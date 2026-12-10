@@ -1,0 +1,2462 @@
+// ==UserScript==
+// @name         YTM · Material You (theme picker + lyrics pill + now playing)
+// @namespace    ytm-m3-expressive
+// @version      4.1
+// @description  Album-art colours for the --md-* tokens, an animated theme picker (Colour + Lyrics + Pulse + Karaoke tabs) that replaces "Get Music Premium", a cog on the fullscreen lyrics card, the instrumental-gap ring sync, the video-mode lyrics pill, and the now-playing / up-next card. v4.1: event-driven, one shared lyrics observer, trimmed hot paths.
+// @match        https://music.youtube.com/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+/* ==========================================================================
+   PART 1: Material You colour, theme picker, karaoke, lyric wrapping,
+           shared lyrics hub, fades
+   ========================================================================== */
+(() => {
+  'use strict';
+
+  const root = document.documentElement;
+  const KEY = 'ytm-theme-v2';
+  const SMOOTH_COLOUR = true;    // cross-fade the --md-* colours on a change (the transition is only attached for ~0.5s per change)
+  const CONTAIN_LINES = false;   // opt-in: adds `contain: layout style` to lyric lines. try it, and turn it off again if scrolling / pulse looks wrong
+  const DEBUG = (() => { try { return localStorage.getItem('ytmt-debug') === '1'; } catch (e) { return false; } })();
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+  // the real startViewTransition, captured before we wrap it (our own morphs use this one)
+  const nativeVT = typeof document.startViewTransition === 'function' ? document.startViewTransition.bind(document) : null;
+
+  /* DEBUGGING. in the DevTools console:
+       ytmtOff.pulse = true     switches one feature off (names: wrap fades ring pill np ui pass pulse)
+     for timings: localStorage.setItem('ytmt-debug','1'), reload, then
+       ytmtPerf()               prints how long each feature has spent running
+       ytmtPerf(true)           same, then resets the counters
+     with DEBUG off the timing wrappers are not installed at all (zero overhead) */
+  const OFF = window.ytmtOff = {};
+  const PERF = {};
+  const rec = (name, d) => { const p = PERF[name] || (PERF[name] = { calls: 0, ms: 0, max: 0 }); p.calls++; p.ms += d; if (d > p.max) p.max = d; };
+  const timed = DEBUG
+    ? (name, fn) => function (...a) { const t = performance.now(); try { return fn.apply(this, a); } finally { rec(name, performance.now() - t); } }
+    : (name, fn) => fn;
+  window.ytmtPerf = reset => {
+    if (!DEBUG) return console.log('[ytmt] timing is off. localStorage.setItem("ytmt-debug","1") and reload');
+    console.table(Object.fromEntries(Object.entries(PERF).map(([k, v]) =>
+      [k, { calls: v.calls, 'total ms': Math.round(v.ms), 'max ms': Math.round(v.max), 'avg ms': +(v.ms / v.calls).toFixed(2) }])));
+    if (reset) for (const k in PERF) delete PERF[k];
+  };
+
+  /* ======================================================================
+     0. SHARED CORE
+     - FS: fullscreen flag, kept up to date by one attribute observer (no more querySelector per tick)
+     - hub: ONE MutationObserver on the lyrics container. fade, pulse, pill, ring and wrapping all subscribe
+       to it instead of each watching document.body for every class change in the whole app
+     - slow: a set of cheap safety-net callbacks, run every 3 s
+     ====================================================================== */
+  let FS = false;
+  const inFS = () => FS;
+
+  const toMs = (v, d) => {
+    v = (v || '').trim();
+    const n = parseFloat(v);
+    if (!Number.isFinite(n)) return d;
+    return /ms$/.test(v) ? n : /s$/.test(v) ? n * 1000 : n;
+  };
+  // a word's duration never changes: read it once (inline first, which needs no style flush)
+  const durCache = new WeakMap();
+  const durOf = w => {
+    let d = durCache.get(w);
+    if (d === undefined) {
+      const inl = w.style.getPropertyValue('--blyrics-duration');
+      d = inl ? toMs(inl, 1200) : toMs(getComputedStyle(w).getPropertyValue('--blyrics-duration'), 1200);
+      durCache.set(w, d);
+    }
+    return d;
+  };
+
+  const isGhostish = n => n.nodeType === 1 && (n.classList.contains('ytmt-br') || n.classList.contains('ytmt-ghosts'));
+  const ignorable = r => {
+    for (const n of r.addedNodes) if (!isGhostish(n)) return false;
+    for (const n of r.removedNodes) if (!isGhostish(n)) return false;
+    return true;
+  };
+  const hub = {
+    el: null, mo: null, subs: new Set(), _lines: null, _inst: null,
+    on(f) { this.subs.add(f); },
+    dirty() { this._lines = null; this._inst = null; },
+    // (the ghost copies used for measuring are attached and removed within one synchronous task,
+    //  and these lists are only built outside it, so no ghost filtering is needed here)
+    lines() {
+      if (!this._lines) this._lines = this.el ? [...this.el.querySelectorAll('.blyrics--line')] : [];
+      return this._lines;
+    },
+    inst() {
+      if (!this._inst) this._inst = this.el ? [...this.el.querySelectorAll('.blyrics--instrumental')] : [];
+      return this._inst;
+    },
+    attach(c) {
+      if (this.mo) this.mo.disconnect();
+      this.el = c; this.dirty();
+      this.mo = new MutationObserver(recs => {
+        let structural = false;
+        for (const r of recs) if (r.type === 'childList' && !ignorable(r)) { structural = true; break; }
+        if (structural) this.dirty();
+        for (const f of this.subs) { try { f(recs, structural); } catch (e) { console.error('[ytmt]', e); } }
+      });
+      this.mo.observe(c, { subtree: true, childList: true, attributes: true, attributeOldValue: true,
+                           attributeFilter: ['class', 'data-word-state'] });
+    }
+  };
+
+  window.__ytmt = { OFF, timed, hub, durOf, toMs, slow: new Set(), onMove: null, onFS: null,
+    pulse: () => state.pulse, karaoke: () => state.karaoke, fs: inFS };
+
+  /* ======================================================================
+     1. COLOUR MATHS (sRGB <-> OKLab <-> OKLCH)
+     ====================================================================== */
+  const lin = c => (c /= 255) <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  function rgbToOklch(r, g, b) {
+    r = lin(r); g = lin(g); b = lin(b);
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    const L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+    const A = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    const B = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    return { L, C: Math.hypot(A, B), h: (Math.atan2(B, A) * 180 / Math.PI + 360) % 360 };
+  }
+  const hexToRgb = hex => { const n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+
+  /* a seed is { h, C, neutral } */
+  function seedFromHex(hex) {
+    const { C, h } = rgbToOklch(...hexToRgb(hex));
+    return C < 0.03 ? { h: 285, C: 0.02, neutral: true } : { h, C: clamp(C, 0.07, 0.16), neutral: false };
+  }
+  function seedFromPixels(data) {
+    const BINS = 24, bins = Array.from({ length: BINS }, () => ({ w: 0, c: 0, x: 0, y: 0 }));
+    let maxC = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 200) continue;
+      const { L, C, h } = rgbToOklch(data[i], data[i + 1], data[i + 2]);
+      if (L < 0.15 || L > 0.95) continue;               // ignore near-black / near-white
+      maxC = Math.max(maxC, C);
+      const w = C * C;                                   // favour vivid pixels
+      const b = bins[Math.floor(h / (360 / BINS)) % BINS];
+      b.w += w; b.c += C * w;
+      b.x += Math.cos(h * Math.PI / 180) * w; b.y += Math.sin(h * Math.PI / 180) * w;
+    }
+    const best = bins.reduce((a, b) => (b.w > a.w ? b : a));
+    if (best.w === 0 || maxC < 0.03) return { h: 285, C: 0.02, neutral: true };   // greyscale cover
+    return {
+      h: (Math.atan2(best.y, best.x) * 180 / Math.PI + 360) % 360,
+      C: Math.min(Math.max(best.c / best.w, 0.06), 0.16),
+      neutral: false
+    };
+  }
+
+  /* ======================================================================
+     2. PALETTE (M3-style dark scheme, tone-based, in OKLCH)
+     ====================================================================== */
+  const ok = (L, C, h) => `oklch(${L.toFixed(3)} ${C.toFixed(3)} ${h.toFixed(1)})`;
+  function palette({ h, C, neutral }, amoled) {
+    const a1 = neutral ? 0.02 : C;                       // primary chroma
+    const a2 = neutral ? 0.015 : C * 0.38;               // secondary: quieter
+    const a3 = neutral ? 0.02 : C * 0.7;                 // tertiary: hue-shifted
+    const h3 = (h + 60) % 360;
+    const n = neutral ? 0.006 : 0.012;                   // surface tint
+    const surfaces = amoled
+      ? { surface: ok(0, 0, h), 'surface-lowest': ok(0, 0, h), 'surface-low': ok(0.15, n, h),
+          'surface-container': ok(0.18, n, h), 'surface-high': ok(0.22, n * 1.1, h), 'surface-highest': ok(0.26, n * 1.1, h) }
+      : { surface: ok(0.175, n, h), 'surface-lowest': ok(0.145, n, h), 'surface-low': ok(0.205, n, h),
+          'surface-container': ok(0.225, n * 1.1, h), 'surface-high': ok(0.265, n * 1.2, h), 'surface-highest': ok(0.305, n * 1.2, h) };
+    return {
+      primary: ok(0.80, a1, h),            'on-primary': ok(0.28, a1 * 0.8, h),
+      'primary-container': ok(0.38, a1 * 0.9, h), 'on-primary-container': ok(0.91, a1 * 0.35, h),
+      secondary: ok(0.81, a2, h),          'on-secondary': ok(0.30, a2, h),
+      'secondary-container': ok(0.36, a2, h),     'on-secondary-container': ok(0.90, a2 * 0.6, h),
+      tertiary: ok(0.82, a3, h3),          'on-tertiary': ok(0.30, a3 * 0.8, h3),
+      'tertiary-container': ok(0.39, a3 * 0.9, h3), 'on-tertiary-container': ok(0.92, a3 * 0.35, h3),
+      ...surfaces,
+      'on-surface': ok(0.91, 0.01, h),     'on-surface-variant': ok(0.82, 0.02, h),
+      outline: ok(0.64, 0.02, h),          'outline-variant': ok(0.38, 0.02, h),
+      'inverse-primary': ok(0.48, a1 * 0.9, h)
+    };
+  }
+  const TOKS = Object.keys(palette({ h: 0, C: 0.1, neutral: false }, false));
+  const TRANS = TOKS.map(k => `--md-${k} 450ms ease`).join(', ');
+
+  /* writes only the tokens that actually changed. the colour transition is attached to :root only for the
+     ~0.5s a change takes, so the registered (inheriting) properties don't make every later restyle expensive.
+     no transition at all while the tab is hidden (nobody can see it) */
+  const curPal = {};
+  let transT = 0, booted = false;
+  const apply = pal => {
+    let changed = false;
+    for (const k in pal) if (curPal[k] !== pal[k]) { changed = true; break; }
+    if (!changed) return;
+    if (SMOOTH_COLOUR && booted && !document.hidden) {
+      root.style.transition = TRANS;
+      clearTimeout(transT);
+      transT = setTimeout(() => { root.style.transition = ''; }, 500);
+    }
+    for (const k in pal) if (curPal[k] !== pal[k]) { root.style.setProperty(`--md-${k}`, pal[k]); curPal[k] = pal[k]; }
+  };
+
+  /* ======================================================================
+     3. STATE  (saved in localStorage)
+     ====================================================================== */
+  const DEFAULTS = { mode: 'seed', seed: '#b69df8', amoled: false, karaoke: false, idleExit: true, videoPill: true };  // lavender, karaoke off
+  // lyric overrides: a missing value = "use the CSS default"
+  const LYR_DEF = { idle: { wght: 535, wdth: 100, rond: 80 }, active: { wght: 535, wdth: 100, rond: 80 } };   // keep in step with the --fs-*-idle/active defaults in the CSS
+
+  const PULSE_DEF = { on: false, start: 13, delta: 500, tail: 1000 };   // start: % into the word. delta: extra weight at the peak (can be negative). tail: settle time in ms
+  const LYR_KEYS = ['wght', 'wdth', 'rond'];
+  const LYR_RANGES = { wght: [1, 1000, 'Weight'], wdth: [25, 151, 'Width'], rond: [0, 100, 'Roundness'] };
+  const LYR_GROUPS = { idle: 'Inactive lines', active: 'Active line' };
+
+  let state = { ...DEFAULTS, lyrics: { idle: {}, active: {} } };
+  try { Object.assign(state, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) { /* ignore */ }
+  state.lyrics = { idle: { ...(state.lyrics && state.lyrics.idle) }, active: { ...(state.lyrics && state.lyrics.active) } };
+  state.pulse = { ...PULSE_DEF, ...(state.pulse || {}) };
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* ignore */ } };
+
+  function applyLyrics() {
+    for (const g of ['idle', 'active']) for (const k of LYR_KEYS) {
+      const v = state.lyrics[g][k], name = `--ytmt-${k}-${g}`;
+      if (typeof v === 'number') root.style.setProperty(name, String(v));
+      else root.style.removeProperty(name);
+    }
+    lockSoon(120, true);   // active-line metrics changed, so the frozen wrapping must be re-measured
+  }
+
+  // word pulse (the Better Lyrics theme animation). off -> animation removed; start > 0 -> animation-delay as a % of the word's duration
+  function applyPulse() {
+    root.toggleAttribute('data-ytmt-nopulse', !state.pulse.on);
+    root.toggleAttribute('data-ytmt-pdelay', state.pulse.on && state.pulse.start > 0);
+    root.style.setProperty('--ytmt-pulse-start', String(state.pulse.start));
+    root.style.setProperty('--ytmt-pulse-delta', String(state.pulse.delta));
+    root.style.setProperty('--ytmt-pulse-tail', String(state.pulse.tail));
+    root.setAttribute('data-ytmt-pv', '');
+    lockSoon(120, true);   // pulse strength changes how wide a swollen word gets, so re-measure the wrapping
+  }
+
+  function applyVideoMode() {
+    root.toggleAttribute('data-ytmt-pill', !!state.videoPill);
+  }
+
+  let coverSeed = null;      // last seed read from the album cover
+  let lastSrc = '';
+
+  function applyTheme() {
+    if (state.mode === 'album') {
+      if (coverSeed) apply(palette(coverSeed, state.amoled));
+      updateCover();                                   // no-op unless the cover changed
+    } else {
+      apply(palette(seedFromHex(state.seed), state.amoled));
+    }
+  }
+
+  /* ======================================================================
+     4. ALBUM COVER -> SEED  (picked up from an observer on the player-bar <img>, no polling)
+     ====================================================================== */
+  const COVER_SEL = 'ytmusic-player-bar img.image, ytmusic-player-bar .image img';
+  function coverSrc() {
+    const img = document.querySelector(COVER_SEL);
+    return img && img.src && !img.src.startsWith('data:') ? img.src : '';
+  }
+  const smallUrl = src => src.replace(/=w\d+-h\d+[^?#]*/, '=w64-h64-l90-rj');
+  // one reusable canvas, instead of a new one per song
+  let coverCanvas = null, coverCtx = null;
+  function updateCover() {
+    const src = coverSrc();
+    if (!src || src === lastSrc) return;
+    lastSrc = src;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        if (!coverCanvas) {
+          coverCanvas = document.createElement('canvas');
+          coverCanvas.width = coverCanvas.height = 32;
+          coverCtx = coverCanvas.getContext('2d', { willReadFrequently: true });
+        }
+        coverCtx.clearRect(0, 0, 32, 32);
+        coverCtx.drawImage(img, 0, 0, 32, 32);
+        coverSeed = seedFromPixels(coverCtx.getImageData(0, 0, 32, 32).data);
+        if (state.mode === 'album') apply(palette(coverSeed, state.amoled));
+      } catch (e) { /* canvas tainted (no CORS): keep the current palette */ }
+    };
+    img.src = smallUrl(src);
+  }
+  let coverMO = null, coverImg = null;
+  function hookCover() {
+    const img = document.querySelector(COVER_SEL);
+    if (!img || img === coverImg) return;
+    coverImg = img;
+    if (coverMO) coverMO.disconnect();
+    coverMO = new MutationObserver(() => { if (state.mode === 'album') updateCover(); });
+    coverMO.observe(img, { attributes: true, attributeFilter: ['src'] });
+    if (state.mode === 'album') updateCover();
+  }
+
+  /* ======================================================================
+     5. THEME PICKER
+     ====================================================================== */
+  const PRESETS = [
+    ['Lavender', '#b69df8'], ['Blue', '#64b5f6'], ['Teal', '#4db6ac'], ['Green', '#81c784'],
+    ['Amber', '#ffb74d'], ['Coral', '#ff8a65'], ['Rose', '#f48fb1'], ['Slate', '#90a4ae']
+  ];
+  /* NOTE: YouTube enforces Trusted Types, so assigning innerHTML throws.
+     Everything below is built with createElement / createElementNS instead. */
+  const NS = 'http://www.w3.org/2000/svg';
+  const X_D = "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
+  const PALETTE_D = "M12 2C6.49 2 2 6.49 2 12s4.49 10 10 10c1.38 0 2.5-1.12 2.5-2.5 0-.61-.23-1.2-.64-1.67-.08-.1-.13-.21-.13-.33 0-.28.22-.5.5-.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9zm-5.5 9c-.83 0-1.5-.67-1.5-1.5S5.67 8 6.5 8 8 8.67 8 9.5 7.33 11 6.5 11zm3-4C8.67 7 8 6.33 8 5.5S8.67 4 9.5 4s1.5.67 1.5 1.5S10.33 7 9.5 7zm5 0c-.83 0-1.5-.67-1.5-1.5S13.67 4 14.5 4s1.5.67 1.5 1.5S15.33 7 14.5 7zm3 4c-.83 0-1.5-.67-1.5-1.5S16.67 8 17.5 8s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z";
+  function svgIcon(d, marker) {
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '24'); svg.setAttribute('height', '24');
+    svg.setAttribute('fill', 'currentColor');
+    svg.style.display = 'block';
+    if (marker) svg.setAttribute('data-ytmt-icon', '1');
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+    return svg;
+  }
+  function h(tag, props = {}, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'class') e.className = v;
+      else if (k === 'text') e.textContent = v;
+      else if (k === 'style') e.style.cssText = v;
+      else e.setAttribute(k, v);
+    }
+    kids.flat().forEach(c => e.append(c));
+    return e;
+  }
+
+  const swatchBg = hex => {
+    const s = seedFromHex(hex);
+    return `linear-gradient(135deg, ${ok(0.8, s.C, s.h)} 50%, ${ok(0.38, s.C * 0.9, s.h)} 50%)`;
+  };
+
+  // moves the sliding pill under the button that has .on
+  function moveInd(seg) {
+    const b = seg.querySelector(':scope > button.on');
+    if (!b || !b.offsetWidth) return;                 // panel hidden, try again when it shows
+    let ind = seg.querySelector(':scope > .ytmt-ind');
+    const fresh = !ind;
+    if (fresh) { ind = h('span', { class: 'ytmt-ind' }); seg.prepend(ind); ind.style.transition = 'none'; }
+    ind.style.translate = b.offsetLeft + 'px 0';
+    ind.style.width = b.offsetWidth + 'px';
+    if (fresh) { void ind.offsetWidth; ind.style.transition = ''; }   // first placement doesn't animate
+  }
+
+  function ensureStyle() {
+    if (document.getElementById('ytmt-style')) return;
+    const st = document.createElement('style');
+    st.id = 'ytmt-style';
+    st.textContent = `
+      @keyframes ytmt-fade { from { opacity: 0; } }
+      @keyframes ytmt-in   { from { opacity: 0; scale: .86; translate: 0 -14px; } }
+      @keyframes ytmt-pop  { from { opacity: 0; scale: .5; } }
+      .ytmt-scrim { position: fixed; inset: 0; z-index: 2147483647; display: grid; place-items: center;
+        background: rgba(0,0,0,.5); animation: ytmt-fade 250ms ease-out backwards; }
+      .ytmt-scrim.page { inset: 66px 0 96px 0; background: var(--md-surface, #141218); }
+      .ytmt-scrim.out { opacity: 0; transition: opacity 200ms ease-in; pointer-events: none; }
+      .ytmt-card { box-sizing: border-box; width: min(580px, calc(100vw - 32px)); max-height: calc(100% - 24px);
+        overflow: auto; padding: 28px; color: var(--md-on-surface, #e6e0e9);
+        background: var(--md-surface-high, #2b2930); border-radius: var(--md-r-2xl, 36px);
+        font-family: var(--md-font, system-ui, sans-serif);
+        animation: ytmt-in 650ms var(--md-spring-bouncy, cubic-bezier(.2,0,0,1)) backwards; }
+      @supports (corner-shape: squircle) { .ytmt-card { corner-shape: squircle; } }
+      .ytmt-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+      .ytmt-head h2 { margin: 0; font-size: 28px; line-height: 36px; font-weight: 700; }
+      .ytmt-x { all: unset; box-sizing: border-box; display: grid; place-items: center; width: 44px; height: 44px;
+        border-radius: 50%; cursor: pointer; color: var(--md-on-surface-variant, #cac4d0);
+        transition: border-radius 700ms var(--md-spring, ease), scale 600ms var(--md-spring, ease), background-color 200ms; }
+      .ytmt-x:hover { border-radius: 34%; scale: 1.1; background: var(--md-surface-highest, #36343b); }
+      .ytmt-x:active { scale: .88; }
+      .ytmt-label { margin: 20px 0 10px; font-size: 14px; font-weight: 500; letter-spacing: .1px;
+        color: var(--md-on-surface-variant, #cac4d0); }
+      .ytmt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 14px 10px; }
+      .ytmt-sw { all: unset; box-sizing: border-box; display: flex; flex-direction: column; align-items: center;
+        gap: 8px; padding: 6px 0; cursor: pointer; animation: ytmt-pop 600ms var(--md-spring, ease) backwards;
+        animation-delay: calc(var(--i, 0) * 35ms); }
+      .ytmt-chip { position: relative; width: 64px; height: 64px; border-radius: 24px; display: grid; place-items: center;
+        transition: border-radius 700ms var(--md-spring, ease), scale 600ms var(--md-spring, ease), outline-color 200ms; }
+      .ytmt-sw:hover .ytmt-chip { border-radius: 34%; scale: 1.08; }
+      .ytmt-sw:active .ytmt-chip { scale: .9; }
+      .ytmt-sw.on .ytmt-chip { border-radius: 50%; outline: 3px solid var(--md-primary, #d0bcff); outline-offset: 4px; }
+      .ytmt-sw.on .ytmt-chip::after { content: ""; width: 26px; height: 26px; border-radius: 50%;
+        background: rgba(0,0,0,.55) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='white'%3E%3Cpath d='M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z'/%3E%3C/svg%3E") center / 18px no-repeat; }
+      .ytmt-chip.album  { background: conic-gradient(from 20deg, #f88, #fc8, #9e9, #8cf, #c9f, #f88); }
+      .ytmt-chip.custom { background: var(--ytmt-custom, var(--md-surface-highest, #36343b)); }
+      .ytmt-chip.custom::before { content: "+"; font-size: 30px; line-height: 1; font-weight: 300; color: var(--md-on-surface, #e6e0e9); }
+      .ytmt-sw.on .ytmt-chip.custom::before { content: none; }
+      .ytmt-name { font-size: 12px; line-height: 16px; font-weight: 500; letter-spacing: .5px; color: var(--md-on-surface-variant, #cac4d0); }
+      .ytmt-sw.on .ytmt-name { color: var(--md-on-surface, #e6e0e9); }
+      .ytmt-sw input { position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none; }
+      .ytmt-seg { display: inline-flex; gap: 4px; padding: 4px; border-radius: 999px; background: var(--md-surface-container, #211f26); }
+      .ytmt-seg button { all: unset; box-sizing: border-box; padding: 10px 20px; border-radius: 999px; cursor: pointer;
+        font-size: 14px; font-weight: 500; color: var(--md-on-surface-variant, #cac4d0);
+        transition: background-color 250ms, color 250ms, scale 600ms var(--md-spring, ease); }
+      .ytmt-seg button:active { scale: .94; }
+      .ytmt-seg button.on { background: var(--md-secondary-container, #4a4458); color: var(--md-on-secondary-container, #e8def8); }
+      .ytmt-foot { display: flex; justify-content: flex-end; margin-top: 22px; }
+      .ytmt-reset { all: unset; padding: 10px 20px; border-radius: 999px; cursor: pointer; font-size: 14px; font-weight: 500;
+        color: var(--md-primary, #d0bcff); transition: background-color 200ms, scale 600ms var(--md-spring, ease); }
+      .ytmt-reset:hover { background: color-mix(in srgb, var(--md-primary, #d0bcff) 12%, transparent); }
+      .ytmt-reset:active { scale: .94; }
+      .ytmt-x:focus-visible, .ytmt-sw:focus-visible .ytmt-chip, .ytmt-seg button:focus-visible, .ytmt-reset:focus-visible {
+        outline: 3px solid var(--md-secondary, #ccc2dc); outline-offset: 2px; }
+
+      /* lyrics tab */
+      .ytmt-tabs { display: flex; margin: 4px 0 0; }
+      .ytmt-tabs button { flex: 1; text-align: center; }
+      .ytmt-panel[hidden] { display: none; }
+      .ytmt-prev { margin: 18px 0 4px; padding: 18px 20px; border-radius: var(--md-r-xl, 28px);
+        background: var(--md-surface-container, #211f26); display: grid; gap: 6px; overflow: hidden; }
+      .ytmt-prev-line { font-family: var(--md-font, system-ui, sans-serif); font-size: 28px; line-height: 36px;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        transition: font-weight 200ms, font-stretch 200ms, font-variation-settings 200ms; }
+      .ytmt-row { padding: 3px 0 2px; }
+      .ytmt-rtop { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 5px; }
+      .ytmt-rl { font-size: 14px; font-weight: 500; color: var(--md-on-surface, #e6e0e9); }
+      .ytmt-rtop output { font-size: 13px; font-variant-numeric: tabular-nums; color: var(--md-on-surface-variant, #cac4d0); }
+      .ytmt-bar { position: relative; height: 44px; touch-action: none; border-radius: 22px; }
+      .ytmt-svg { display: block; width: 100%; height: 44px; overflow: visible; }
+      .ytmt-bar input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; opacity: 0;
+        cursor: pointer; -webkit-appearance: none; appearance: none; background: transparent; }
+      .ytmt-bar input::-webkit-slider-runnable-track { height: 44px; -webkit-appearance: none; }
+      .ytmt-bar input::-webkit-slider-thumb { -webkit-appearance: none; width: 0; height: 44px; }
+      .ytmt-bar:has(input:focus-visible) { outline: 3px solid var(--md-secondary, #ccc2dc); outline-offset: 3px; }
+      .ytmt-b-track { fill: var(--md-surface-lowest, #0f0d13); }
+      .ytmt-b-fill, .ytmt-b-div { fill: var(--md-primary, #d0bcff); }
+      .ytmt-ico-f { fill: var(--md-on-primary, #381e72); }
+      .ytmt-ico-t { fill: var(--md-on-surface-variant, #cac4d0); }
+
+      /* save button */
+      .ytmt-foot { gap: 8px; }
+      .ytmt-save { all: unset; padding: 10px 24px; border-radius: 999px; cursor: pointer; font-size: 14px; font-weight: 500;
+        background: var(--md-primary, #d0bcff); color: var(--md-on-primary, #381e72);
+        transition: opacity 200ms, scale 600ms var(--md-spring, ease); }
+      .ytmt-save[hidden] { display: none; }
+      .ytmt-save:active { scale: .94; }
+      .ytmt-save:disabled { opacity: .38; cursor: default; pointer-events: none; }
+      .ytmt-save:focus-visible { outline: 3px solid var(--md-secondary, #ccc2dc); outline-offset: 2px; }
+
+      /* karaoke tab: switches */
+      .ytmt-tg { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: space-between;
+        gap: 16px; width: 100%; padding: 14px 4px; cursor: pointer; }
+      .ytmt-tg[aria-disabled="true"] { opacity: .38; pointer-events: none; }
+      .ytmt-tg-t { display: grid; gap: 2px; }
+      .ytmt-tg-t b { font-size: 16px; line-height: 24px; font-weight: 500; color: var(--md-on-surface, #e6e0e9); }
+      .ytmt-tg-t span { font-size: 13px; line-height: 18px; color: var(--md-on-surface-variant, #cac4d0); }
+      .ytmt-sw2 { position: relative; flex: none; width: 52px; height: 32px; box-sizing: border-box; border-radius: 16px;
+        background: var(--md-surface-highest, #36343b); border: 2px solid var(--md-outline, #938f99);
+        transition: background-color 250ms, border-color 250ms; }
+      .ytmt-sw2::after { content: ""; position: absolute; top: 50%; left: 6px; width: 16px; height: 16px; border-radius: 50%;
+        translate: 0 -50%; background: var(--md-outline, #938f99);
+        transition: left 500ms var(--md-spring, ease), width 400ms var(--md-spring, ease), height 400ms var(--md-spring, ease), background-color 250ms; }
+      .ytmt-tg[aria-checked="true"] .ytmt-sw2 { background: var(--md-primary, #d0bcff); border-color: var(--md-primary, #d0bcff); }
+      .ytmt-tg[aria-checked="true"] .ytmt-sw2::after { left: 22px; width: 24px; height: 24px; background: var(--md-on-primary, #381e72); }
+      .ytmt-tg:active .ytmt-sw2::after { left: 4px; width: 28px; height: 28px; }
+      .ytmt-tg[aria-checked="true"]:active .ytmt-sw2::after { left: 20px; }
+      .ytmt-tg:focus-visible .ytmt-sw2 { outline: 3px solid var(--md-secondary, #ccc2dc); outline-offset: 2px; }
+
+      /* cog on the lyrics card (fullscreen only) */
+      .ytmt-cog { all: unset; box-sizing: border-box; position: absolute; top: 24px; right: 24px; z-index: 3;
+        width: 48px; height: 48px; display: grid; place-items: center; border-radius: 50%; cursor: pointer;
+        color: var(--md-on-surface-variant, #cac4d0);
+        background: color-mix(in srgb, var(--md-on-surface, #e6e0e9) 8%, transparent);
+        transition: border-radius 700ms var(--md-spring, ease), scale 600ms var(--md-spring, ease),
+                    rotate 900ms var(--md-spring, ease), opacity 300ms, background-color 200ms; }
+      .ytmt-cog:hover { border-radius: 34%; scale: 1.1; rotate: 60deg;
+        background: color-mix(in srgb, var(--md-on-surface, #e6e0e9) 14%, transparent); }
+      .ytmt-cog:active { scale: .88; }
+      .ytmt-cog:focus-visible { outline: 3px solid var(--md-secondary, #ccc2dc); outline-offset: 2px; }
+      .ytmt-cog.away { visibility: hidden; }
+      ytmusic-app-layout:not([player-fullscreened]) .ytmt-cog { display: none; }
+      html:is([data-ytm-idle], [data-ytmt-hold]):not([data-ytmt-active]) .ytmt-cog { opacity: 0; pointer-events: none; }
+
+      /* controls under the lyrics box (karaoke, "stay" mode) */
+      #ytmt-ctl { position: fixed; left: 0; top: 0; z-index: 2147483000; display: flex; align-items: center; gap: 6px;
+        translate: -50% 0; transform-origin: 50% 0; opacity: 0; scale: .9; visibility: hidden; pointer-events: none;
+        font-family: var(--md-font, system-ui, sans-serif);
+        transition: opacity 200ms var(--md-emph, ease), scale 500ms var(--md-spring, ease), visibility 0s 500ms; }
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] #ytmt-ctl { opacity: 1; scale: 1; visibility: visible; pointer-events: auto;
+        transition: opacity 150ms var(--md-emph, ease), scale 700ms var(--md-spring, ease), visibility 0s; }
+      #ytmt-ctl button { all: unset; box-sizing: border-box; position: relative; overflow: hidden; display: grid; place-items: center;
+        width: 60px; height: 60px; cursor: pointer;
+        background: var(--md-secondary-container, #4a4458); color: var(--md-on-secondary-container, #e8def8);
+        transition: border-radius 800ms var(--md-spring-bouncy, ease), scale 700ms var(--md-spring-bouncy, ease),
+                    rotate 800ms var(--md-spring-bouncy, ease), background-color 250ms; }
+      /* state layer */
+      #ytmt-ctl button::before { content: ""; position: absolute; inset: 0; background: currentColor; opacity: 0; transition: opacity 200ms; }
+      #ytmt-ctl button:hover::before { opacity: .16; }
+      #ytmt-ctl button:active::before { opacity: .26; }
+      #ytmt-ctl button svg { position: relative; scale: 1.3;
+        transition: scale 700ms var(--md-spring-bouncy, ease), rotate 700ms var(--md-spring-bouncy, ease); }
+      #ytmt-ctl button:hover svg { scale: 1.55; }
+      #ytmt-ctl button:active svg { scale: 1.15; }
+      /* hovered button swells, its neighbours step back */
+      #ytmt-ctl button:hover { scale: 1.14; }
+      #ytmt-ctl button:active { scale: 1.05 .84; }
+      #ytmt-ctl button:has(+ button:hover), #ytmt-ctl button:hover + button { scale: .93; }
+      /* mirrored shapes: prev and next are exact mirror images, play sits in the middle */
+      #ytmt-ctl [data-a="prev"] { border-radius: 30px 10px 10px 30px; }
+      #ytmt-ctl [data-a="next"] { border-radius: 10px 30px 30px 10px; }
+      #ytmt-ctl [data-a="prev"]:hover, #ytmt-ctl [data-a="next"]:hover { border-radius: 50%; }
+      #ytmt-ctl [data-a="prev"]:hover svg { rotate: -8deg; }
+      #ytmt-ctl [data-a="next"]:hover svg { rotate: 8deg; }
+      #ytmt-ctl [data-a="play"] { width: 80px; height: 80px; border-radius: 34%;
+        background: var(--md-primary, #d0bcff); color: var(--md-on-primary, #381e72); }
+      #ytmt-ctl [data-a="play"].playing { border-radius: 50%; }
+      #ytmt-ctl [data-a="play"]:hover { border-radius: 42% 58% 46% 54% / 56% 44% 56% 44%; rotate: 6deg; }
+      #ytmt-ctl [data-a="play"]:hover svg { rotate: -6deg; }
+      #ytmt-ctl [data-a="play"]:active { border-radius: 30% 70% 38% 62% / 62% 38% 62% 38%; }
+      /* exit fullscreen sits outside the trio, so the trio stays centred under the box */
+      #ytmt-ctl [data-a="fs"] { position: absolute; right: 100%; top: 50%; margin: -28px 36px 0 0; width: 56px; height: 56px; border-radius: 50%; }
+      #ytmt-ctl [data-a="fs"]:hover { border-radius: 34%; }
+      #ytmt-ctl [data-a="fs"]:hover svg { rotate: 90deg; }
+      /* mirror of the exit-fullscreen button, on the right of the trio */
+      #ytmt-ctl [data-a="themes"] { position: absolute; left: 100%; top: 50%; margin: -28px 0 0 36px; width: 56px; height: 56px; border-radius: 50%; }
+      #ytmt-ctl [data-a="themes"]:hover { border-radius: 34%; }
+      #ytmt-ctl [data-a="themes"]:hover svg { rotate: 90deg; }
+      #ytmt-ctl .away { visibility: hidden; }
+      /* buttons pop in one after another each time the bar appears */
+      @keyframes ytmt-btn-in { from { opacity: 0; scale: .4; translate: 0 18px; } }
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] #ytmt-ctl button { animation: ytmt-btn-in 700ms var(--md-spring-bouncy, ease) backwards; }
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] #ytmt-ctl [data-a="prev"] { animation-delay: 40ms; }
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] #ytmt-ctl [data-a="play"] { animation-delay: 0ms; }
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] #ytmt-ctl [data-a="next"] { animation-delay: 80ms; }
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] #ytmt-ctl :is([data-a="fs"], [data-a="themes"]) { animation-delay: 120ms; }
+      @media (prefers-reduced-motion: reduce) { #ytmt-ctl button, #ytmt-ctl button svg { transition-duration: .01ms !important; animation: none !important; } }
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] ytmusic-app-layout[player-fullscreened],
+      html:is([data-ytm-idle], [data-ytmt-hold])[data-ytmt-active] ytmusic-app-layout[player-fullscreened] * { cursor: auto !important; }
+
+      /* cog <-> card morph */
+      .ytmt-scrim.morph, .ytmt-scrim.morph .ytmt-card { animation: none; }
+      @keyframes ytmt-r-open  { from { border-radius: 24px; } to { border-radius: 36px; } }
+      @keyframes ytmt-r-close { from { border-radius: 36px; } to { border-radius: 24px; } }
+      ::view-transition-group(ytmt-morph) { animation-duration: 600ms; animation-timing-function: cubic-bezier(.2, 0, 0, 1);
+        overflow: clip; animation-name: -ua-view-transition-group-anim-ytmt-morph, ytmt-r-open; }
+      html[data-ytmt-vt="close"]::view-transition-group(ytmt-morph) {
+        animation-name: -ua-view-transition-group-anim-ytmt-morph, ytmt-r-close; }
+      ::view-transition-old(ytmt-morph), ::view-transition-new(ytmt-morph) { width: 100%; height: 100%; }
+
+      /* ---- extra animation ---- */
+      @keyframes ytmt-rise  { from { opacity: 0; translate: var(--ytmt-dx, 0px) 14px; } }
+      @keyframes ytmt-check { from { scale: 0; rotate: -90deg; } }
+
+      /* panels: slide in from the side of the tab you picked, children stagger */
+      .ytmt-panel:not([hidden]) > * {
+        animation: ytmt-rise 550ms var(--md-spring, cubic-bezier(.2, 0, 0, 1)) backwards;
+        animation-delay: calc(60ms + var(--j, 0) * 40ms); }
+
+      /* sliding pill for segmented buttons (tabs + Standard/AMOLED) */
+      .ytmt-seg { position: relative; }
+      .ytmt-seg button { position: relative; z-index: 1; }
+      .ytmt-seg button.on { background: transparent; }
+      .ytmt-ind { position: absolute; top: 4px; bottom: 4px; left: 0; width: 0; z-index: 0; pointer-events: none;
+        border-radius: 999px; background: var(--md-secondary-container, #4a4458);
+        transition: translate 550ms var(--md-spring, cubic-bezier(.2, 0, 0, 1)), width 550ms var(--md-spring, cubic-bezier(.2, 0, 0, 1)); }
+
+      /* swatch selection: ring fades in, check pops */
+      .ytmt-chip { outline: 3px solid transparent; outline-offset: 4px; }
+      .ytmt-sw.on .ytmt-chip::after { animation: ytmt-check 500ms var(--md-spring-bouncy, cubic-bezier(.2, 0, 0, 1)) backwards; }
+
+      /* word pulse tab section */
+      .ytmt-row.off { opacity: .38; pointer-events: none; transition: opacity 250ms; }
+      .ytmt-row { transition: opacity 250ms; }
+
+      /* word pulse (overrides the Better Lyrics theme rules) */
+      html[data-ytmt-nopulse] ytmusic-app-layout[player-fullscreened] .blyrics--line .blyrics--word { animation: none !important; }
+      html[data-ytmt-pdelay] ytmusic-app-layout[player-fullscreened] .blyrics--line[data-ytmt-pl] .blyrics--word:is([data-word-state="active"], [data-word-state="past"]) {
+        animation-delay: calc(var(--blyrics-duration, 1200ms) * var(--ytmt-pulse-start, 0) / 100) !important; }
+
+      /* pulse tab */
+      html[data-ytmt-pv] ytmusic-app-layout[player-fullscreened] {
+        --pulse-delta: var(--ytmt-pulse-delta, 250);
+        --pulse-tail: calc(var(--ytmt-pulse-tail, 260) * 1ms); }
+      @keyframes ytmt-pv { 13% { font-weight: clamp(1, calc(var(--pw, 700) + var(--pd, 250)), 1000); } }
+      .ytmt-pv { place-items: center; margin-bottom: 10px; }
+      .ytmt-pv-word { display: inline-block; font-family: var(--md-font, system-ui, sans-serif); font-size: 44px; line-height: 56px;
+        font-weight: var(--pw, 700); animation: ytmt-pv 1460ms cubic-bezier(.2, 0, 0, 1) infinite; }
+
+      /* close: card shrinks away while the scrim fades */
+      .ytmt-scrim.out .ytmt-card { scale: .92; translate: 0 12px; transition: scale 220ms ease-in, translate 220ms ease-in; }
+
+      /* video mode: selectable layout cards */
+      .ytmt-vgrp { display: grid; gap: 8px; margin-top: 4px; }
+      .ytmt-vc { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 16px;
+        padding: 12px 16px 12px 12px; border-radius: 20px; cursor: pointer;
+        background: var(--md-surface-container, #211f26); color: var(--md-on-surface, #e6e0e9);
+        transition: border-radius 700ms var(--md-spring, ease), background-color 250ms, color 250ms, scale 600ms var(--md-spring, ease); }
+      .ytmt-vc:hover { border-radius: 28px; background: var(--md-surface-high, #2b2930); }
+      .ytmt-vc:active { scale: .98; }
+      .ytmt-vc[aria-checked="true"] { border-radius: 28px; background: var(--md-secondary-container, #4a4458); color: var(--md-on-secondary-container, #e8def8); }
+      .ytmt-vc:focus-visible { outline: 3px solid var(--md-secondary, #ccc2dc); outline-offset: 2px; }
+      .ytmt-vc-art { flex: none; display: block; width: 120px; height: 76px; border-radius: 14px; overflow: hidden; }
+      .ytmt-vc-art svg { display: block; width: 100%; height: 100%; }
+      .ytmt-vc-t { display: grid; gap: 2px; flex: 1; min-width: 0; }
+      .ytmt-vc-t b { font-size: 16px; line-height: 24px; font-weight: 500; }
+      .ytmt-vc-t span { font-size: 13px; line-height: 18px; color: var(--md-on-surface-variant, #cac4d0); }
+      .ytmt-vc[aria-checked="true"] .ytmt-vc-t span { color: inherit; opacity: .8; }
+      .ytmt-vc-ck { flex: none; width: 28px; height: 28px; box-sizing: border-box; border-radius: 50%; display: grid; place-items: center;
+        border: 2px solid var(--md-outline, #938f99);
+        transition: background-color 250ms, border-color 250ms; }
+      .ytmt-vc-ck::after { content: ""; width: 18px; height: 18px; background: var(--md-on-primary, #381e72); scale: 0;
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z'/%3E%3C/svg%3E") center / contain no-repeat;
+                mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z'/%3E%3C/svg%3E") center / contain no-repeat;
+        transition: scale 500ms var(--md-spring-bouncy, ease); }
+      .ytmt-vc[aria-checked="true"] .ytmt-vc-ck { background: var(--md-primary, #d0bcff); border-color: var(--md-primary, #d0bcff); }
+      .ytmt-vc[aria-checked="true"] .ytmt-vc-ck::after { scale: 1; }
+
+      /* illustration colours */
+      .ytmt-vi-bg    { fill: var(--md-surface-lowest, #0f0d13); }
+      .ytmt-vi-bar   { fill: var(--md-surface-highest, #36343b); }
+      .ytmt-vi-video { fill: var(--md-tertiary-container, #633b48); }
+      .ytmt-vi-sun   { fill: var(--md-on-tertiary-container, #ffd8e4); opacity: .55; }
+      .ytmt-vi-card  { fill: var(--md-surface-high, #2b2930); }
+      .ytmt-vi-line  { fill: var(--md-outline, #938f99); opacity: .7; }
+      .ytmt-vi-hl    { fill: var(--md-primary, #d0bcff); }
+      .ytmt-vi-pill  { fill: rgba(0, 0, 0, .82); }
+      @media (prefers-reduced-motion: reduce) { .ytmt-vc, .ytmt-vc-ck, .ytmt-vc-ck::after { transition-duration: .01ms !important; } }
+
+      @media (prefers-reduced-motion: reduce) {
+        .ytmt-panel:not([hidden]) > *, .ytmt-sw.on .ytmt-chip::after, .ytmt-pv-word { animation: none !important; }
+        .ytmt-ind, .ytmt-scrim.out .ytmt-card { transition: none !important; }
+      }
+    `;
+    if (CONTAIN_LINES) st.textContent += `\nytmusic-app-layout[player-fullscreened] .blyrics--line { contain: layout style; }`;
+    if (SMOOTH_COLOUR) {
+      // registering the tokens as <color> lets them transition. note: they then have an initial value, so
+      // var(--md-x, fallback) uses #1c1b1f instead of the fallback until the script sets them.
+      // (the actual `transition` is attached to :root only while a colour change is running, see apply())
+      st.textContent += '\n' + TOKS.map(k => `@property --md-${k} { syntax: '<color>'; inherits: true; initial-value: #1c1b1f; }`).join('\n');
+    }
+    document.head.appendChild(st);
+  }
+
+  /* ======================================================================
+     5b. MORPHING CAPSULE SLIDER (Pixel-style brightness bar)
+     One SVG per slider. The filled part, the dark part and the thin divider are
+     all drawn from one geometry function every frame, so corner radii, heights
+     and widths change together instead of rectangles sliding inside a container.
+     A transparent native <input type=range> sits on top, so mouse, touch and
+     keyboard all work normally. (Its rAF loop only runs while a spring is moving.)
+     ====================================================================== */
+  const BAR_H = 44;
+  const ICON_D = {
+    wght: 'M15.6 10.79c.97-.67 1.65-1.77 1.65-2.79 0-2.26-1.75-4-4-4H7v14h7.04c2.09 0 3.71-1.7 3.71-3.79 0-1.52-.86-2.82-2.15-3.42zM10 6.5h3c.83 0 1.5.67 1.5 1.5s-.67 1.5-1.5 1.5h-3v-3zm3.5 9H10v-3h3.5c.83 0 1.5.67 1.5 1.5s-.67 1.5-1.5 1.5z',
+    wdth: 'M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z',
+    delta: 'M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66.19-.34.05-.08.07-.12C8.48 10.94 10.42 7.54 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C12.96 17.55 11 21 11 21z',
+    tail: 'M6 2v6h.01L6 8.01 10 12l-4 4 .01.01H6V22h12v-5.99h-.01L18 16l-4-4 4-3.99-.01-.01H18V2H6zm10 14.5V20H8v-3.5l4-4 4 4zm-4-5l-4-4V4h8v3.5l-4 4z',
+    start: 'M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42C16.07 4.74 14.12 4 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9 9-4.03 9-9c0-2.12-.74-4.07-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z',
+    rond: 'M19 19h2v2h-2v-2zm0-2h2v-2h-2v2zM3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm0-4h2V3H3v2zm4 0h2V3H7v2zm8 16h2v-2h-2v2zm-4 0h2v-2h-2v2zm4 0h2v-2h-2v2zm-8 0h2v-2H7v2zm-4 0h2v-2H3v2zM21 8c0-2.76-2.24-5-5-5h-5v2h5c1.65 0 3 1.35 3 3v5h2V8z'
+  };
+  const svgEl = (tag, attrs = {}) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [a, v] of Object.entries(attrs)) e.setAttribute(a, v);
+    return e;
+  };
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const ss = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+  // rounded rect with a separate radius per corner (radii are clamped so they never overlap)
+  function pillPath(x, y, w, hh, tl, tr, br, bl) {
+    if (w < 0.5 || hh < 0.5) return '';
+    const m = Math.min(w, hh) / 2;
+    tl = clamp(tl, 0, m); tr = clamp(tr, 0, m); br = clamp(br, 0, m); bl = clamp(bl, 0, m);
+    const f = n => Math.round(n * 100) / 100;
+    return `M${f(x + tl)} ${f(y)}H${f(x + w - tr)}A${f(tr)} ${f(tr)} 0 0 1 ${f(x + w)} ${f(y + tr)}`
+         + `V${f(y + hh - br)}A${f(br)} ${f(br)} 0 0 1 ${f(x + w - br)} ${f(y + hh)}`
+         + `H${f(x + bl)}A${f(bl)} ${f(bl)} 0 0 1 ${f(x)} ${f(y + hh - bl)}`
+         + `V${f(y + tl)}A${f(tl)} ${f(tl)} 0 0 1 ${f(x + tl)} ${f(y)}Z`;
+  }
+
+  function makeBar({ g, k, min, max, value, label }) {
+    const id = `ytmt-b-${g}-${k}`;
+    const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const svg = svgEl('svg', { class: 'ytmt-svg', 'aria-hidden': 'true', preserveAspectRatio: 'none' });
+    const mkClip = cid => { const c = svgEl('clipPath', { id: cid }), p = svgEl('path'); c.append(p); return [c, p]; };
+    const [clipF, clipFp] = mkClip(id + '-cf'), [clipT, clipTp] = mkClip(id + '-ct');
+    const defs = svgEl('defs'); defs.append(clipF, clipT);
+    const track = svgEl('path', { class: 'ytmt-b-track' });
+    const fill = svgEl('path', { class: 'ytmt-b-fill' });
+    const divider = svgEl('path', { class: 'ytmt-b-div' });
+    const gT = svgEl('g', { 'clip-path': `url(#${id}-ct)` }), gF = svgEl('g', { 'clip-path': `url(#${id}-cf)` });
+    const icoT = svgEl('path', { class: 'ytmt-ico-t', d: ICON_D[k] }), icoF = svgEl('path', { class: 'ytmt-ico-f', d: ICON_D[k] });
+    gT.append(icoT); gF.append(icoF);
+    svg.append(defs, track, fill, divider, gT, gF);
+    const input = h('input', { type: 'range', min, max, step: 1, value, 'data-g': g, 'data-k': k, 'aria-label': label });
+    const el = h('div', { class: 'ytmt-bar' }, svg, input);
+
+    const frac = v => clamp((v - min) / (max - min), 0, 1);
+    let W = 0, target = frac(value), pos = target, vel = 0;
+    let press = 0, pressV = 0, pressT = 0, raf = 0, last = 0, ready = false;
+
+    function draw() {
+      if (W < 160) return;
+      const H = BAR_H, f = clamp(pos, 0, 1), p = clamp(press, -0.1, 1.2);
+      // 1. how much of the divider + dark part is still separate (1) or has merged into the fill (0)
+      const kk = 1 - ss((f - 0.9) / 0.1);
+      const d = lerp(4, 6, p) * kk, gp = lerp(6, 5, p) * kk, hz = d + 2 * gp;
+      const minF = 30, minT = 30 * kk;
+      const free = W - hz - minT - minF;
+      const wf = minF + f * free, wt = minT + (1 - f) * free;
+      // 2. small parts are shorter, so they look like pebbles instead of thin slits
+      const hF = H * lerp(0.74, 1, ss((wf - minF) / (H * 1.4)));
+      const hT = H * lerp(0.74, 1, ss((wt - 30) / (H * 1.4)));
+      // 3. corner radii
+      const sp = clamp(Math.abs(vel) / 2.2, 0, 1), lead = Math.sign(vel) * sp;
+      const base = lerp(12, 6, p);
+      const relax = w => ss((w - 30) / (H * 0.9));
+      const oF = Math.min(hF / 2, wf / 2), oT = Math.min(hT / 2, wt / 2);
+      let inF = lerp(wf / 2, base, relax(wf)) * (1 - 0.4 * lead);
+      const inT = lerp(wt / 2, base, relax(wt)) * (1 + 0.4 * lead);
+      inF = lerp(inF, oF, 1 - kk);                      // when merged, the fill's right end is fully round
+      // 4. paths
+      const dF = pillPath(0, (H - hF) / 2, wf, hF, oF, inF, inF, oF);
+      const dT = pillPath(wf + hz, (H - hT) / 2, wt, hT, inT, oT, oT, inT);
+      const hd = H * lerp(0.52, 0.70, p) * (1 + 0.12 * sp);
+      const dD = pillPath(wf + gp, (H - hd) / 2, d, hd, d / 2, d / 2, d / 2, d / 2);
+      const safe = d => d || 'M-10 -10h.01v.01z';   // a clipPath with an empty path is invalid and gets ignored
+      fill.setAttribute('d', dF); clipFp.setAttribute('d', safe(dF));
+      track.setAttribute('d', dT); clipTp.setAttribute('d', safe(dT));
+      divider.setAttribute('d', dD);
+      const tr = `translate(${W - 28 - 12} ${(H - 24) / 2})`;
+      icoT.setAttribute('transform', tr); icoF.setAttribute('transform', tr);
+    }
+
+    // springs: position (a little bouncy) and press (snappier)
+    const K = 420, C = 2 * 0.55 * Math.sqrt(K), KP = 600, CP = 2 * 0.7 * Math.sqrt(KP);
+    function step(now) {
+      raf = 0;
+      let t = Math.min((now - last) / 1000, 0.05);
+      last = now;
+      while (t > 0) {
+        const dt = Math.min(t, 1 / 240);
+        vel += (K * (target - pos) - C * vel) * dt; pos += vel * dt;
+        pressV += (KP * (pressT - press) - CP * pressV) * dt; press += pressV * dt;
+        t -= dt;
+      }
+      draw();
+      if (Math.abs(vel) > 0.002 || Math.abs(target - pos) > 0.0004 || Math.abs(pressV) > 0.002 || Math.abs(pressT - press) > 0.002)
+        raf = requestAnimationFrame(step);
+      else { pos = target; vel = 0; press = pressT; pressV = 0; draw(); }
+    }
+    const kick = () => { if (!raf) { last = performance.now(); raf = requestAnimationFrame(step); } };
+
+    const down = () => { pressT = 1; if (REDUCED) { press = 1; draw(); } else kick(); };
+    const up = () => { if (!pressT) return; pressT = 0; if (REDUCED) { press = 0; draw(); } else kick(); };
+    el.addEventListener('pointerdown', down);
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', up, true);
+
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (w !== W) { W = w; svg.setAttribute('viewBox', `0 0 ${W} ${BAR_H}`); draw(); }
+    });
+    ro.observe(el);
+
+    return {
+      g, k, el, input,
+      set(v) {
+        target = frac(v);
+        if (!ready || REDUCED) { pos = target; vel = 0; ready = true; draw(); } else kick();
+      },
+      destroy() {
+        cancelAnimationFrame(raf); ro.disconnect();
+        window.removeEventListener('pointerup', up, true);
+        window.removeEventListener('pointercancel', up, true);
+      }
+    };
+  }
+
+  let picker = null;   // { el, page, onKey, cog, off }
+
+  function openPicker(page = false, fromCog = null) {
+    if (picker || morphing) return;
+    ensureStyle();
+    let tab = 'colour';
+    const REDUCED_UI = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const TAB_ORDER = ['colour', 'lyrics', 'pulse', 'karaoke'];
+    const fmt = (g, k, v) => g !== 'pulse' ? String(v) : k === 'start' ? v + '%' : k === 'tail' ? v + ' ms' : (v > 0 ? '+' : '') + v;
+    let shown = false;
+
+    // sliders edit a draft; state.lyrics (and the real lyrics) only change on Save
+    let draft = { idle: { ...state.lyrics.idle }, active: { ...state.lyrics.active }, pulse: { ...state.pulse } };
+    const cur = (g, k) => typeof draft[g][k] === 'number' ? draft[g][k] : LYR_DEF[g][k];
+    const dirty = () => ['idle', 'active'].some(g => LYR_KEYS.some(k => draft[g][k] !== state.lyrics[g][k]))
+      || Object.keys(PULSE_DEF).some(k => draft.pulse[k] !== state.pulse[k]);
+    const bars = [];   // the morphing slider for each lyric setting
+
+    const lyricsPanel = () => {
+      const wrap = h('div', { class: 'ytmt-panel', 'data-panel': 'lyrics', hidden: '' },
+        h('div', { class: 'ytmt-prev' },
+          h('div', { class: 'ytmt-prev-line', 'data-prev': 'idle', text: 'The line you just sang' }),
+          h('div', { class: 'ytmt-prev-line', 'data-prev': 'active', text: 'The line you’re singing' })));
+      for (const g of ['idle', 'active']) {
+        wrap.append(h('div', { class: 'ytmt-label', text: LYR_GROUPS[g] }));
+        for (const k of LYR_KEYS) {
+          const [min, max, name] = LYR_RANGES[k];
+          const bar = makeBar({ g, k, min, max, value: cur(g, k), label: `${LYR_GROUPS[g]} ${name}` });
+          bars.push(bar);
+          wrap.append(h('div', { class: 'ytmt-row' },
+            h('div', { class: 'ytmt-rtop' },
+              h('span', { class: 'ytmt-rl', text: name }),
+              h('output', { 'data-out': `${g}-${k}`, text: String(cur(g, k)) })),
+            bar.el));
+        }
+      }
+      return wrap;
+    };
+
+    const PULSE_ROWS = [['start', 'Starts at (% into the word)', 0, 90], ['delta', 'Strength', -500, 500], ['tail', 'Settle time', 0, 2000]];
+    const pulsePanel = () => {
+      const wrap = h('div', { class: 'ytmt-panel', 'data-panel': 'pulse', hidden: '' },
+        h('div', { class: 'ytmt-prev ytmt-pv' }, h('span', { class: 'ytmt-pv-word', text: 'Pulse' })));
+      wrap.append(toggle('', 'Pulse words as they’re sung', 'Each word swells briefly while it is being sung.', { 'data-pulse': '' }));
+      for (const [k, name, min, max] of PULSE_ROWS) {
+        const bar = makeBar({ g: 'pulse', k, min, max, value: cur('pulse', k), label: name });
+        bars.push(bar);
+        wrap.append(h('div', { class: 'ytmt-row', 'data-pulse-row': '' },
+          h('div', { class: 'ytmt-rtop' },
+            h('span', { class: 'ytmt-rl', text: name }),
+            h('output', { 'data-out': `pulse-${k}`, text: fmt('pulse', k, cur('pulse', k)) })),
+          bar.el));
+      }
+      return wrap;
+    };
+
+    const toggle = (key, title, sub, extra = {}) => h('button', { class: 'ytmt-tg', role: 'switch', ...(key ? { 'data-key': key } : {}), 'aria-checked': 'false', ...extra },
+      h('span', { class: 'ytmt-tg-t' }, h('b', { text: title }), h('span', { text: sub })),
+      h('span', { class: 'ytmt-sw2' }));
+    // tiny illustrations of the two layouts, drawn with the theme colours
+    const videoArt = kind => {
+      const s = svgEl('svg', { viewBox: '0 0 120 76', 'aria-hidden': 'true' });
+      const r = (cls, x, y, w, hh, rx) => svgEl('rect', { class: 'ytmt-vi-' + cls, x, y, width: w, height: hh, rx });
+      s.append(r('bg', 0, 0, 120, 76, 0));
+      if (kind === 'pill') {
+        s.append(r('video', 14, 8, 92, 52, 6), svgEl('circle', { class: 'ytmt-vi-sun', cx: 80, cy: 26, r: 8 }),
+          r('pill', 30, 43, 60, 12, 6), r('hl', 37, 47.5, 26, 3, 1.5), r('line', 66, 47.5, 17, 3, 1.5));
+      } else {
+        s.append(r('video', 8, 12, 68, 38, 5), svgEl('circle', { class: 'ytmt-vi-sun', cx: 58, cy: 25, r: 6 }),
+          r('card', 80, 12, 32, 38, 5),
+          r('line', 85, 19, 20, 3, 1.5), r('hl', 85, 27, 22, 3, 1.5), r('line', 85, 35, 17, 3, 1.5), r('line', 85, 42, 21, 3, 1.5));
+      }
+      s.append(r('bar', 6, 64, 108, 6, 3));
+      return s;
+    };
+    const videoChoice = (v, title, sub) => h('button', { class: 'ytmt-vc', role: 'radio', 'data-v': v, 'aria-checked': 'false' },
+      h('span', { class: 'ytmt-vc-art' }, videoArt(v)),
+      h('span', { class: 'ytmt-vc-t' }, h('b', { text: title }), h('span', { text: sub })),
+      h('span', { class: 'ytmt-vc-ck' }));
+
+    const karaokePanel = () => h('div', { class: 'ytmt-panel', 'data-panel': 'karaoke', hidden: '' },
+      h('div', { class: 'ytmt-label', text: 'Fullscreen' }),
+      toggle('karaoke', 'Karaoke mode when idle', 'Lyrics take over the screen after a few seconds without input.'),
+      toggle('idleExit', 'Mouse movement exits karaoke', 'When off, karaoke stays and a small control bar appears under the lyrics.'),
+      h('div', { class: 'ytmt-label', text: 'Video mode' }),
+      h('div', { class: 'ytmt-vgrp', role: 'radiogroup', 'aria-label': 'Video mode layout' },
+        videoChoice('pill', 'Lyrics pill', 'Big video with the current line floating over it.'),
+        videoChoice('split', 'Side by side', 'Video on the left, the lyrics panel on the right.')));
+
+    const el = h('div', { class: 'ytmt-scrim' + (page ? ' page' : '') },
+      h('div', { class: 'ytmt-card', role: 'dialog', 'aria-label': 'Themes' },
+        h('div', { class: 'ytmt-head' },
+          h('h2', { text: 'Themes' }),
+          h('button', { class: 'ytmt-x', 'aria-label': 'Close' }, svgIcon(X_D))),
+        h('div', { class: 'ytmt-seg ytmt-tabs' },
+          h('button', { 'data-tab': 'colour', text: 'Colour' }),
+          h('button', { 'data-tab': 'lyrics', text: 'Lyrics' }),
+          h('button', { 'data-tab': 'pulse', text: 'Pulse' }),
+          h('button', { 'data-tab': 'karaoke', text: 'Karaoke' })),
+        h('div', { class: 'ytmt-panel', 'data-panel': 'colour' },
+          h('div', { class: 'ytmt-label', text: 'Colour' }),
+          h('div', { class: 'ytmt-grid' },
+            h('button', { class: 'ytmt-sw', 'data-mode': 'album' },
+              h('span', { class: 'ytmt-chip album' }), h('span', { class: 'ytmt-name', text: 'Album art' })),
+            PRESETS.map(([n, hex]) => h('button', { class: 'ytmt-sw', 'data-seed': hex },
+              h('span', { class: 'ytmt-chip', style: `background:${swatchBg(hex)}` }),
+              h('span', { class: 'ytmt-name', text: n }))),
+            h('label', { class: 'ytmt-sw', 'data-custom': '' },
+              h('span', { class: 'ytmt-chip custom' }), h('span', { class: 'ytmt-name', text: 'Custom' }),
+              h('input', { type: 'color', value: state.seed }))),
+          h('div', { class: 'ytmt-label', text: 'Surfaces' }),
+          h('div', { class: 'ytmt-seg' },
+            h('button', { 'data-amoled': '0', text: 'Standard' }),
+            h('button', { 'data-amoled': '1', text: 'AMOLED' }))),
+        lyricsPanel(),
+        pulsePanel(),
+        karaokePanel(),
+        h('div', { class: 'ytmt-foot' },
+          h('button', { class: 'ytmt-reset', text: 'Reset' }),
+          h('button', { class: 'ytmt-save', text: 'Save', hidden: '' }))));
+    el.querySelectorAll('.ytmt-sw').forEach((b, i) => b.style.setProperty('--i', i));
+    el.querySelectorAll('.ytmt-panel').forEach(p => [...p.children].forEach((c, i) => c.style.setProperty('--j', i)));
+
+    const refresh = () => {
+      const seed = state.seed.toLowerCase();
+      const isPreset = PRESETS.some(([, h]) => h === seed);
+      el.querySelectorAll('.ytmt-sw').forEach(b => {
+        let on = false;
+        if (b.dataset.mode === 'album') on = state.mode === 'album';
+        else if (b.dataset.seed) on = state.mode === 'seed' && b.dataset.seed === seed;
+        else if ('custom' in b.dataset) on = state.mode === 'seed' && !isPreset;
+        b.classList.toggle('on', on);
+      });
+      el.querySelectorAll('.ytmt-vc').forEach(b => b.setAttribute('aria-checked', String((b.dataset.v === 'pill') === !!state.videoPill)));
+      el.querySelector('.ytmt-chip.custom').style.setProperty('--ytmt-custom', state.mode === 'seed' && !isPreset ? swatchBg(state.seed) : '');
+      el.querySelectorAll('.ytmt-seg:not(.ytmt-tabs) button').forEach(b => b.classList.toggle('on', (b.dataset.amoled === '1') === state.amoled));
+      el.querySelectorAll('.ytmt-tg[data-key]').forEach(b => {
+        b.setAttribute('aria-checked', String(!!state[b.dataset.key]));
+        if (b.dataset.key === 'idleExit') b.setAttribute('aria-disabled', String(!state.karaoke));
+      });
+      el.querySelectorAll('.ytmt-seg:not(.ytmt-tabs)').forEach(moveInd);
+    };
+
+    // lyrics tab: sync sliders, readouts and the preview with the draft
+    const refreshLyrics = () => {
+      el.querySelectorAll('input[type=range]').forEach(r => {
+        const v = cur(r.dataset.g, r.dataset.k);
+        if (Number(r.value) !== v) r.value = v;
+        el.querySelector(`[data-out="${r.dataset.g}-${r.dataset.k}"]`).textContent = fmt(r.dataset.g, r.dataset.k, v);
+      });
+      el.querySelectorAll('.ytmt-prev-line').forEach(p => {
+        const g = p.dataset.prev;
+        p.style.fontWeight = String(cur(g, 'wght'));
+        p.style.fontStretch = cur(g, 'wdth') + '%';
+        p.style.fontVariationSettings = `"ROND" ${cur(g, 'rond')}`;
+        p.style.opacity = g === 'idle' ? '.6' : '1';
+      });
+      el.querySelectorAll('.ytmt-tg[data-pulse]').forEach(b => b.setAttribute('aria-checked', String(draft.pulse.on)));
+      el.querySelectorAll('[data-pulse-row]').forEach(r => r.classList.toggle('off', !draft.pulse.on));
+      const pw = el.querySelector('.ytmt-pv-word');
+      if (pw) {                                                   // live preview of the pulse
+        pw.style.setProperty('--pw', cur('active', 'wght'));
+        pw.style.setProperty('--pd', draft.pulse.delta);
+        pw.style.fontStretch = cur('active', 'wdth') + '%';
+        pw.style.fontVariationSettings = `"ROND" ${cur('active', 'rond')}`;
+        pw.style.animationDuration = (1200 + draft.pulse.tail) + 'ms';
+        pw.style.animationName = draft.pulse.on ? '' : 'none';
+      }
+      bars.forEach(b => b.set(cur(b.g, b.k)));
+      el.querySelector('.ytmt-save').disabled = !dirty();
+    };
+
+    const showTab = t => {
+      const card = el.querySelector('.ytmt-card');
+      const h0 = shown && !REDUCED_UI ? card.offsetHeight : 0;
+      el.style.setProperty('--ytmt-dx', (TAB_ORDER.indexOf(t) >= TAB_ORDER.indexOf(tab) ? 28 : -28) + 'px');
+      tab = t;
+      el.querySelectorAll('.ytmt-panel').forEach(p => { p.hidden = p.dataset.panel !== t; });
+      el.querySelectorAll('.ytmt-tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+      el.querySelector('.ytmt-save').hidden = t !== 'lyrics' && t !== 'pulse';
+      el.querySelectorAll('.ytmt-seg').forEach(moveInd);
+      if (h0) {                                        // card glides to its new height
+        const h1 = card.offsetHeight;
+        if (h1 !== h0) {
+          card.style.overflow = 'hidden';
+          const a = card.animate([{ height: h0 + 'px' }, { height: h1 + 'px' }],
+            { duration: 450, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+          a.onfinish = a.oncancel = () => { card.style.overflow = ''; };
+        }
+      }
+      shown = true;
+    };
+
+    const commit = () => { save(); applyTheme(); refresh(); };
+
+    el.addEventListener('click', e => {
+      const t = e.target;
+      if (t === el || t.closest('.ytmt-x')) return closePicker();
+      const tabBtn = t.closest('.ytmt-tabs button');
+      if (tabBtn) return showTab(tabBtn.dataset.tab);
+      const sw = t.closest('.ytmt-sw[data-mode], .ytmt-sw[data-seed]');
+      if (sw) {
+        if (sw.dataset.mode) state.mode = 'album';
+        else { state.mode = 'seed'; state.seed = sw.dataset.seed; }
+        return commit();
+      }
+      const seg = t.closest('.ytmt-seg:not(.ytmt-tabs) button');
+      if (seg) { state.amoled = seg.dataset.amoled === '1'; return commit(); }
+      const vc = t.closest('.ytmt-vc');
+      if (vc) { state.videoPill = vc.dataset.v === 'pill'; save(); applyVideoMode(); return refresh(); }
+      const tg = t.closest('.ytmt-tg');
+      if (tg && 'pulse' in tg.dataset) { draft.pulse.on = !draft.pulse.on; return refreshLyrics(); }
+      if (tg) { state[tg.dataset.key] = !state[tg.dataset.key]; save(); applyKaraoke(); applyVideoMode(); return refresh(); }
+      if (t.closest('.ytmt-save')) {
+        state.lyrics = { idle: { ...draft.idle }, active: { ...draft.active } };
+        state.pulse = { ...draft.pulse };
+        save(); applyLyrics(); applyPulse();
+        const sb = el.querySelector('.ytmt-save');
+        if (!REDUCED_UI) sb.animate([{ scale: 1 }, { scale: 1.14 }, { scale: .97 }, { scale: 1 }],
+          { duration: 500, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+        return refreshLyrics();
+      }
+      if (t.closest('.ytmt-reset')) {
+        if (tab === 'lyrics') {                 // resets the draft only, press Save to apply
+          draft = { idle: {}, active: {}, pulse: draft.pulse };
+          return refreshLyrics();
+        }
+        if (tab === 'pulse') {
+          draft.pulse = { ...PULSE_DEF };
+          return refreshLyrics();
+        }
+        if (tab === 'karaoke') {
+          state.karaoke = DEFAULTS.karaoke; state.idleExit = DEFAULTS.idleExit; state.videoPill = DEFAULTS.videoPill;
+          save(); applyKaraoke(); applyVideoMode(); return refresh();
+        }
+        state = { ...DEFAULTS, lyrics: state.lyrics, pulse: state.pulse, karaoke: state.karaoke, idleExit: state.idleExit, videoPill: state.videoPill };
+        el.querySelector('input[type=color]').value = state.seed;
+        return commit();
+      }
+    });
+    el.querySelector('input[type=color]').addEventListener('input', e => {
+      state.mode = 'seed'; state.seed = e.target.value; commit();
+    });
+    el.addEventListener('input', e => {
+      const r = e.target;
+      if (!(r instanceof HTMLInputElement) || r.type !== 'range') return;
+      draft[r.dataset.g][r.dataset.k] = Number(r.value);   // preview only, no page-wide restyle
+      refreshLyrics();
+    });
+
+    const onKey = e => { if (e.key === 'Escape') closePicker(); };
+    const mount = () => {
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(el);
+      const segRO = new ResizeObserver(() => el.querySelectorAll('.ytmt-seg').forEach(moveInd));
+      segRO.observe(el.querySelector('.ytmt-card'));
+      picker = { el, page, onKey, cog: fromCog, off: () => { bars.forEach(b => b.destroy()); segRO.disconnect(); } };
+      refresh(); refreshLyrics(); showTab(tab);
+    };
+    const focusX = () => { const x = el.querySelector('.ytmt-x'); if (x) x.focus({ preventScroll: true }); };
+
+    if (fromCog && CAN_VT()) {
+      // the cog morphs into the card
+      const card = el.querySelector('.ytmt-card');
+      el.classList.add('morph');
+      morphing = true; root.dataset.ytmtVt = 'open';
+      fromCog.style.viewTransitionName = 'ytmt-morph';
+      const vt = nativeVT(() => {
+        fromCog.style.viewTransitionName = ''; fromCog.classList.add('away');
+        card.style.viewTransitionName = 'ytmt-morph';
+        mount();
+      });
+      vt.updateCallbackDone.then(focusX, () => {});
+      vt.finished.finally(() => { card.style.viewTransitionName = ''; delete root.dataset.ytmtVt; morphing = false; });
+    } else { mount(); focusX(); }
+  }
+
+  function closePicker() {
+    if (!picker) return;
+    const { el, onKey, off, cog: from } = picker;
+    picker = null;
+    if (off) off();
+    document.removeEventListener('keydown', onKey, true);
+    if (from && from.isConnected && from.getClientRects().length && CAN_VT()) {
+      // the card morphs back into the cog
+      const card = el.querySelector('.ytmt-card');
+      card.style.viewTransitionName = 'ytmt-morph';
+      morphing = true; root.dataset.ytmtVt = 'close';
+      const vt = nativeVT(() => {
+        card.style.viewTransitionName = ''; el.remove();
+        from.classList.remove('away'); from.style.viewTransitionName = 'ytmt-morph';
+      });
+      vt.finished.finally(() => { from.style.viewTransitionName = ''; delete root.dataset.ytmtVt; morphing = false; });
+      return;
+    }
+    if (from) from.classList.remove('away');
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 220);
+  }
+
+  /* ======================================================================
+     6. HIJACK "Get Music Premium" (profile menu entry + the Premium page)
+     Menu rows are only scanned shortly after something menu-like is added to the page (see the body
+     observer in the boot section), not on every DOM change.
+     ====================================================================== */
+  const PREMIUM_RE = /get\s+(music|youtube)\s+premium/i;
+  const ROW_SEL = 'ytmusic-compact-link-renderer, ytmusic-menu-navigation-item-renderer, ytmusic-menu-service-item-renderer, tp-yt-paper-item';
+  const MENU_SEL = 'ytmusic-multi-page-menu-renderer, ytmusic-menu-popup-renderer, ytmusic-popup-container';
+
+  function ensureRow(row) {
+    row.dataset.ytmt = '1';
+    const title = row.querySelector('yt-formatted-string, .title, .text');
+    if (title && title.textContent.trim() !== 'Themes') title.textContent = 'Themes';
+    row.setAttribute('aria-label', 'Themes');
+    const icon = row.querySelector('yt-icon, .icon');
+    if (icon && !icon.querySelector('[data-ytmt-icon]')) icon.replaceChildren(svgIcon(PALETTE_D, true));
+  }
+  function hookMenus() {
+    document.querySelectorAll(MENU_SEL).forEach(menu => {
+      menu.querySelectorAll('a[href*="music_premium"]').forEach(a => {
+        const row = a.closest(ROW_SEL) || a;
+        ensureRow(row);
+      });
+      menu.querySelectorAll(ROW_SEL).forEach(row => {
+        if (row.dataset.ytmt || PREMIUM_RE.test(row.textContent)) ensureRow(row);
+      });
+    });
+  }
+
+  /* swallow every pointer event on a hijacked row so YTM never navigates */
+  ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'touchstart', 'touchend', 'click'].forEach(type => {
+    window.addEventListener(type, e => {
+      const row = e.target && e.target.closest && e.target.closest('[data-ytmt]');
+      if (!row) return;
+      e.stopImmediatePropagation();
+      if (type === 'click') {
+        e.preventDefault();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));  // close the profile menu
+        setTimeout(() => { try { openPicker(false); } catch (err) { console.error('[ytmt] picker failed', err); } }, 60);
+      }
+    }, true);
+  });
+
+  /* if the Premium page itself is opened, show the picker in its place */
+  const isPremiumRoute = () => /\/(music_)?premium/i.test(location.pathname);
+  let lastAuto = '';
+  function checkRoute() {
+    if (isPremiumRoute()) {
+      if (!picker && lastAuto !== location.href) { lastAuto = location.href; openPicker(true); }
+    } else if (picker && picker.page) closePicker();
+  }
+
+  /* ======================================================================
+     6b. KARAOKE SETTINGS, COG, MOUSE CONTROLS
+     ====================================================================== */
+  const COG_D = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
+  const CTL_D = {
+    prev: 'M6 6h2v12H6zm3.5 6 8.5 6V6z', next: 'm6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z',
+    play: 'M8 5v14l11-7z', pause: 'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
+    fs: 'M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z'
+  };
+  const CAN_VT = () => !!nativeVT && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let morphing = false, cog = null, ctl = null, lastKey = 0, hideT = 0;
+  /* "hold": in stay mode we latch the karaoke look on our own attribute (data-ytmt-hold), so it no longer
+     depends on whatever the other script does to data-ytm-idle when the mouse moves. the CSS treats
+     data-ytm-idle and data-ytmt-hold as the same thing. */
+  const setHold = on => {
+    if (on) { if (!root.hasAttribute('data-ytmt-hold')) root.setAttribute('data-ytmt-hold', ''); }
+    else if (root.hasAttribute('data-ytmt-hold')) root.removeAttribute('data-ytmt-hold');
+  };
+  const isIdle = () => root.hasAttribute('data-ytm-idle') || root.hasAttribute('data-ytmt-hold');
+
+  /* settings -> idle state.
+     karaoke off  -> strip data-ytm-idle whenever it appears
+     stay mode    -> when idle starts, latch data-ytmt-hold; it stays until you press a key, leave fullscreen,
+                     or change the settings, whatever the other script does with data-ytm-idle meanwhile */
+  function applyKaraoke() {
+    if (!state.karaoke) root.removeAttribute('data-ytm-idle');
+    setHold(state.karaoke && !state.idleExit && inFS() && root.hasAttribute('data-ytm-idle'));
+    if (!isIdle() || state.idleExit) root.removeAttribute('data-ytmt-active');
+  }
+  new MutationObserver(() => {
+    const has = root.hasAttribute('data-ytm-idle');
+    if (has && !state.karaoke) { root.removeAttribute('data-ytm-idle'); return; }
+    if (has && state.karaoke && !state.idleExit && inFS()) setHold(true);
+    if (!isIdle()) root.removeAttribute('data-ytmt-active');
+  }).observe(root, { attributes: true, attributeFilter: ['data-ytm-idle'] });
+
+  /* the other script wraps its idle enter/exit in a view transition. when we are going to undo the
+     attribute change (karaoke off, or "stay" mode on exit), that transition would snapshot the lyrics,
+     cross-fade them and make them re-flow for nothing. so for those cases we run the update callback
+     directly with no transition. our own cog morph uses nativeVT and is never affected. */
+  if (nativeVT) document.startViewTransition = function (arg) {
+    const cb = typeof arg === 'function' ? arg : arg && arg.update;
+    const skip = !state.karaoke || (!state.idleExit && inFS() && isIdle() && performance.now() - lastKey > 300);
+    if (!skip || morphing || picker) return nativeVT(arg);
+    let done;
+    try { done = Promise.resolve(cb && cb()); } catch (e) { done = Promise.reject(e); }
+    done.catch(() => {});
+    const settled = done.then(() => {}, () => {});
+    return { ready: settled, finished: settled, updateCallbackDone: done, skipTransition() {}, types: new Set() };
+  };
+
+  function placeCtl() {
+    const sp = document.querySelector('ytmusic-app-layout[player-fullscreened] ytmusic-player-page #side-panel');
+    if (!sp || !ctl) return;
+    const r = sp.getBoundingClientRect();
+    ctl.style.left = (r.left + r.width / 2) + 'px';
+    const room = innerHeight - 6 - r.bottom;                       // space between the box and the hairline progress
+    ctl.style.top = (r.bottom + Math.max(12, (room - 80) / 2)) + 'px';   // play is 80px tall: centre it in that space
+  }
+  function armHide() {
+    clearTimeout(hideT);
+    hideT = setTimeout(() => {
+      if (picker || (ctl && ctl.matches(':hover')) || (cog && cog.matches(':hover'))) return armHide();
+      root.removeAttribute('data-ytmt-active');
+    }, 2500);
+  }
+
+  /* ONE pointermove listener for the whole script (part 3 hooks in through __ytmt.onMove).
+     it does nothing outside fullscreen. the layout read + attribute write for the control bar are
+     batched to one per frame */
+  let moveRAF = 0;
+  const onMoveFrame = () => {
+    moveRAF = 0;
+    if (!state.karaoke || state.idleExit || !inFS() || !isIdle()) return;
+    placeCtl();
+    if (!root.hasAttribute('data-ytmt-active')) root.setAttribute('data-ytmt-active', '');
+    armHide();
+  };
+  window.addEventListener('pointermove', e => {
+    if (!FS) return;                                   // everything below only matters in fullscreen
+    if (!e.movementX && !e.movementY) return;          // layout shifts under a still cursor fire fake moves
+    const f = window.__ytmt.onMove;
+    if (f) f(e);
+    if (!state.karaoke || state.idleExit) return;      // cheap exit before touching the DOM
+    if (!moveRAF) moveRAF = requestAnimationFrame(onMoveFrame);
+  }, { capture: true, passive: true });
+
+  window.addEventListener('keydown', e => {
+    lastKey = performance.now();
+    if (picker || ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+    setHold(false);                                   // a key press leaves karaoke, like before
+    if (!root.hasAttribute('data-ytm-idle')) root.removeAttribute('data-ytmt-active');
+  }, true);
+
+  // cached <video> so the control bar doesn't re-query it
+  let vidEl = null;
+  const getVid = () => (vidEl && vidEl.isConnected) ? vidEl : (vidEl = document.querySelector('video.html5-main-video') || document.querySelector('video'));
+
+  function isPlaying() {
+    const v = getVid();
+    if (v) return !v.paused && !v.ended;
+    return !!document.querySelector('ytmusic-player-bar #play-pause-button:is([title="Pause"], [aria-label="Pause"])');
+  }
+  function syncCtl(force) {
+    if (!ctl) return;
+    const playing = typeof force === 'boolean' ? force : isPlaying();
+    const play = ctl.querySelector('[data-a="play"]');
+    const changed = play.classList.contains('playing') !== playing;
+    if (!changed) return;                              // nothing to update
+    play.classList.toggle('playing', playing);
+    play.querySelector('path').setAttribute('d', playing ? CTL_D.pause : CTL_D.play);
+    if (play.animate) play.querySelector('svg').animate(
+      [{ transform: 'rotate(-90deg) scale(.5)', opacity: 0 }, { transform: 'none', opacity: 1 }],
+      { duration: 550, easing: 'cubic-bezier(.2, 0, 0, 1.3)' });
+  }
+
+  ['play', 'playing', 'pause', 'ended'].forEach(t => document.addEventListener(t, () => syncCtl(), true));   // media events don't bubble
+
+  const ensureUi = timed('ui', function () {
+    ensureStyle();
+    if (!inFS()) setHold(false);
+    if (!ctl || !ctl.isConnected) {
+      const btn = (a, label) => h('button', { 'data-a': a, 'aria-label': label }, svgIcon(a === 'themes' ? COG_D : CTL_D[a]));
+      ctl = h('div', { id: 'ytmt-ctl', role: 'toolbar', 'aria-label': 'Playback controls' },
+        btn('fs', 'Exit full screen'), btn('prev', 'Previous'), btn('play', 'Play or pause'), btn('next', 'Next'), btn('themes', 'Themes'));
+      ctl.addEventListener('click', e => {
+        const b = e.target.closest('button');
+        if (!b) return;
+        if (b.dataset.a === 'themes') { if (!picker && !morphing) openPicker(false, b); return; }
+        const bar = document.querySelector('ytmusic-player-bar');
+        const press = sel => { const t = bar && bar.querySelector(sel); if (t) t.click(); };
+        if (b.dataset.a === 'prev') press('.previous-button');
+        else if (b.dataset.a === 'next') press('.next-button');
+        else if (b.dataset.a === 'play') { press('#play-pause-button'); syncCtl(!b.classList.contains('playing')); }
+        else {
+          const f = bar && bar.querySelector('.fullscreen-button, #fullscreen-button, [aria-label*="ull screen" i]');
+          if (f) f.click(); else if (document.fullscreenElement) document.exitFullscreen();
+        }
+        armHide(); setTimeout(() => syncCtl(), 600);
+      });
+      document.body.appendChild(ctl);
+    }
+    if (!cog || !cog.isConnected) {
+      cog = h('button', { class: 'ytmt-cog', 'aria-label': 'Themes', title: 'Themes' }, svgIcon(COG_D));
+      cog.addEventListener('click', e => { e.stopPropagation(); if (!picker && !morphing) openPicker(false, cog); });
+    }
+    const sp = document.querySelector('ytmusic-player-page #side-panel');
+    if (sp && cog.parentNode !== sp) sp.append(cog);
+    syncCtl();
+  });
+
+  /* ======================================================================
+     7b. FROZEN LYRIC WRAPPING
+     Every line wraps as if it were the active (expanded) line, so lines never
+     re-wrap when they go active <-> inactive.
+
+     Better Lyrics builds each row as  .blyrics-line-main > .blyrics-bidi-run >
+     .blyrics-word-group (inline-block, no-wrap) > .blyrics--word, and lays a
+     second aria-hidden copy (.blyrics-highlight-run) over the visible one. Lines
+     can only wrap BETWEEN word groups, so the breaks go between groups, in both
+     copies.
+
+     For each line we make a hidden copy that has the real .blyrics--active class
+     (same width and padding as the real line), measure which word groups start a
+     new row, and put a <span class="ytmt-br"> before those groups in the real line.
+
+     The word pulse swells the sung word (heavier = wider), so the copies are
+     measured with the weight forced to the pulse peak.
+
+     v4: lines are measured in chunks of CHUNK (first chunk immediately, nearest the active line first,
+     the rest in idle time), so a long song never blocks the main thread. The font size is only re-read
+     when the column width changes, and the width comes from the ResizeObserver, not clientWidth.
+     ====================================================================== */
+  const CHUNK = 20;
+  let lockTimer = 0, lockedW = 0, lockRO = null, lockEl = null, lockForce = false, lockKey = '';
+  let fontVal = '', fontAtW = -1, lockRun = 0;
+  let lockGen = 1;
+  const lockedGen = new WeakMap();       // line -> generation it was measured at
+  window.ytmtLockStats = { runs: 0, lines: 0, ms: 0, last: 0 };   // DevTools: ytmtLockStats
+  const idleCb = cb => window.requestIdleCallback ? requestIdleCallback(cb, { timeout: 400 }) : setTimeout(cb, 16);
+
+  function lockSoon(ms = 120, force = false) {
+    if (force) lockForce = true;
+    clearTimeout(lockTimer);
+    lockTimer = setTimeout(() => { lockTimer = 0; const f = lockForce; lockForce = false; lockWrapping(f); }, ms);
+  }
+
+  // the text rows of a line: { vis: visible run, ov: overlay run }
+  const rowsOf = l => [...l.querySelectorAll(':scope > .blyrics-line-main, :scope > .blyrics-background-line')]
+    .map(row => ({
+      vis: row.querySelector(':scope > .blyrics-bidi-run:not(.blyrics-highlight-run)'),
+      ov: row.querySelector(':scope > .blyrics-highlight-run')
+    }))
+    .filter(r => r.vis);
+  const groupsOf = run => run ? [...run.querySelectorAll(':scope > .blyrics-word-group')] : [];
+
+  // measures one chunk of lines (one forced layout for the whole chunk)
+  function measureChunk(lines, peak, pk) {
+    const t0 = performance.now();
+    // hidden active-styled copies, in their own wrapper so sibling selectors on the real lines don't change.
+    // the real lines get their padding from ".blyrics-container > div", which a copy doesn't match,
+    // so width, padding and box-sizing are copied over explicitly.
+    // the host is still detached while the copies are built, so none of this touches layout
+    const host = document.createElement('div');
+    host.className = 'ytmt-ghosts';
+    Object.assign(host.style, { position: 'absolute', left: '0', top: '0', width: '100%', visibility: 'hidden', pointerEvents: 'none' });
+    const ghosts = lines.map(l => {
+      const cs = getComputedStyle(l);
+      const g = l.cloneNode(true);
+      g.querySelectorAll('.ytmt-br').forEach(b => b.remove());
+      g.removeAttribute('id');
+      g.classList.remove('blyrics--animating');
+      g.removeAttribute('data-ytmt-pl');
+      g.classList.add('blyrics--active');
+      g.style.cssText = `box-sizing:${cs.boxSizing};width:${cs.width};padding:${cs.padding};margin:0;transition:none`;
+      // worst case: the pulse tail (and short words) mean several words, even the whole line, can sit at
+      // peak weight at the same time. so every word is forced to the peak and the breaks are measured at the
+      // widest the line can ever get. the copies are clones, so no pulse animation runs on them
+      if (pk > 0) {
+        g.style.setProperty('font-weight', peak, 'important');
+        g.style.setProperty('--pa', String(pk));
+        g.querySelectorAll('.blyrics--word').forEach(w => {
+          w.style.setProperty('--pa', String(pk));
+          w.style.setProperty('font-weight', peak, 'important');
+          w.style.setProperty('animation', 'none', 'important');
+        });
+      }
+      host.append(g);
+      return g;
+    });
+    lines[0].parentNode.appendChild(host);
+
+    // read (one layout for all copies): a word group whose offsetTop is lower than the previous one
+    // starts a new visual row
+    const plans = ghosts.map(g => rowsOf(g).map(r => {
+      const gr = groupsOf(r.vis).filter(x => x.getClientRects().length), idx = [];
+      if (gr.length < 2) return idx;                 // also skips right-to-left rows (their groups have no box)
+      let top = gr[0].offsetTop;
+      for (let i = 1; i < gr.length; i++) {
+        const t = gr[i].offsetTop;
+        if (t > top + 2) { idx.push(i); top = t; }
+      }
+      return idx;
+    }));
+    host.remove();
+
+    // write: swap the old breaks for the new ones, in both copies of each row (one task, nothing paints in between)
+    lines.forEach((l, i) => {
+      l.querySelectorAll('.ytmt-br').forEach(b => b.remove());
+      rowsOf(l).forEach((r, j) => {
+        const idx = (plans[i] && plans[i][j]) || [];
+        for (const run of [r.vis, r.ov]) {
+          const gr = groupsOf(run);
+          for (const k of idx) {
+            if (!gr[k]) continue;
+            const br = document.createElement('span');
+            br.className = 'ytmt-br';
+            gr[k].before(br);
+          }
+        }
+      });
+      lockedGen.set(l, lockGen);
+    });
+
+    const s = window.ytmtLockStats, dt = performance.now() - t0;
+    s.lines += lines.length; s.ms += dt; s.last = Math.round(dt * 10) / 10;
+  }
+
+  const lockWrapping = timed('wrap', function (force) {
+    if (OFF.wrap || !FS) return;
+    const all = hub.lines();
+    if (!all.length) return;
+
+    // how much heavier the sung word gets at the pulse peak. a negative delta only thins the word,
+    // so the line's own active weight is the widest in that case
+    const pk = state.pulse.on ? Math.max(0, state.pulse.delta) : 0;
+
+    // anything that changes how lines wrap makes every line stale
+    if (force || fontAtW !== lockedW || !fontVal) { fontVal = getComputedStyle(all[0]).fontSize; fontAtW = lockedW; }
+    const key = lockedW + '|' + fontVal + '|' + pk;
+    if (force || key !== lockKey) { lockGen++; lockKey = key; }
+
+    let stale = all.filter(l => lockedGen.get(l) !== lockGen);
+    if (!stale.length) return;                     // everything is already measured
+
+    // nearest the active line first, so what you are looking at is fixed immediately
+    if (stale.length > CHUNK) {
+      const ai = all.findIndex(l => l.classList.contains('blyrics--active'));
+      if (ai >= 0) {
+        const idx = new Map(all.map((l, i) => [l, i]));
+        stale = stale.sort((a, b) => Math.abs(idx.get(a) - ai) - Math.abs(idx.get(b) - ai));
+      }
+    }
+
+    // the weight every word is forced to while measuring: the active weight plus the pulse peak
+    const activeW = typeof state.lyrics.active.wght === 'number' ? state.lyrics.active.wght : LYR_DEF.active.wght;
+    const peak = String(clamp(activeW + pk, 1, 1000));
+
+    const token = ++lockRun;
+    const stats = window.ytmtLockStats;
+
+stats.runs++;
+stats.lastReasons = [...lockTriggerReasons];
+
+for (const reason of lockTriggerReasons) {
+  stats.byReason[reason] =
+    (stats.byReason[reason] || 0) + 1;
+}
+    let i = 0;
+    const next = () => {
+      if (token !== lockRun || !FS) return;        // superseded by a newer run (or left fullscreen)
+      const slice = stale.slice(i, i + CHUNK).filter(l => l.isConnected);   // slice first, then filter (not the whole list per chunk)
+      const more = i + CHUNK < stale.length;
+      i += CHUNK;
+      if (slice.length) measureChunk(slice, peak, pk);
+      if (more) idleCb(next);
+    };
+    next();
+  });
+  window.ytmtLock = () => lockWrapping(true);   // for testing: run ytmtLock() in the DevTools console
+  window.ytmtDebug = () => {        // run while a line is active and copy the output
+    const l = document.querySelector('ytmusic-app-layout[player-fullscreened] .blyrics--line.blyrics--active');
+    if (!l) return console.log('[ytmt] no active line');
+    const rows = rowsOf(l);
+    const rowCount = () => rows.map(r => new Set(groupsOf(r.vis).filter(x => x.getClientRects().length).map(x => x.offsetTop)).size);
+    const brs = [...l.querySelectorAll('.ytmt-br')];
+    const withBreaks = rowCount();
+    brs.forEach(b => { b.style.display = 'none'; });
+    const natural = rowCount();                       // how the active line wraps with no forced breaks
+    brs.forEach(b => b.style.removeProperty('display'));
+    const cs = getComputedStyle(l);
+    console.log('[ytmt] ' + JSON.stringify({
+      text: (rows[0] ? rows[0].vis.textContent : l.textContent).trim().slice(0, 60),
+      width: cs.width, padding: cs.padding, textRows: rows.length,
+      breaks: brs.length, rowsWithBreaks: withBreaks, rowsNatural: natural,
+      pulsePeakDelta: state.pulse.on ? Math.max(0, state.pulse.delta) : 0
+    }));
+  };
+
+  /* LYRIC FOCUS FADES
+     Each line gets data-ytmt-d = its signed distance to the nearest active line (0 = active, h = just
+     ended but still ringing out, -1/-2 before, 1..3 after) and the CSS maps that to opacity.
+     v4: one O(n) sweep over the cached line list, only the lines whose value changed are written. */
+  /* PULSE HOLD
+     data-ytmt-pl is on a line while it is animating and for a while after, so a word's pulse can ring out
+     instead of being cut the instant Better Lyrics drops .blyrics--animating. the CSS keys the pulse
+     (and the "words inherit the line weight" rule) to this attribute instead of the class.
+     v4: only lines that appear in a mutation record are looked at. */
+  const plTimers = new WeakMap();
+  function pulseHold(l) {
+    const t = plTimers.get(l);
+    if (l.classList.contains('blyrics--animating')) {
+      if (t) { clearTimeout(t); plTimers.delete(l); }
+      if (!l.hasAttribute('data-ytmt-pl')) l.setAttribute('data-ytmt-pl', '');
+    } else if (l.hasAttribute('data-ytmt-pl') && !t) {
+      // release only once no word on the line is still ringing out (a pulse lasts the word's duration plus the tail)
+      const release = () => {
+        plTimers.delete(l);
+        if (l.classList.contains('blyrics--animating')) return;
+        const ringing = l.getAnimations({ subtree: true }).some(x => x.animationName === 'ytm-word-pulse' && x.playState !== 'finished');
+        if (ringing) plTimers.set(l, setTimeout(release, 250));
+        else l.removeAttribute('data-ytmt-pl');
+      };
+      plTimers.set(l, setTimeout(release, 400));
+    }
+  }
+
+  let fadeRAF = 0;
+  const fadeSoon = () => { if (!fadeRAF) fadeRAF = requestAnimationFrame(updateFades); };
+  const updateFades = timed('fades', function () {
+    fadeRAF = 0;
+    if (OFF.fades) return;
+    const lines = hub.lines();
+    const n = lines.length;
+    if (!n) return;
+    const act = [];
+    for (let i = 0; i < n; i++) if (lines[i].classList.contains('blyrics--active')) act.push(i);
+    let q = 0;
+    for (let i = 0; i < n; i++) {
+      const l = lines[i];
+      let d = null;
+      if (l.classList.contains('blyrics--active')) d = '0';
+      else if (l.classList.contains('blyrics--animating')) d = 'h';
+      else if (act.length) {
+        while (q < act.length && act[q] < i) q++;                 // act[q] = first active line after i
+        const nxt = q < act.length ? act[q] : -1;
+        const prv = q > 0 ? act[q - 1] : -1;                      // last active line before i
+        let best;
+        if (prv < 0) best = i - nxt;
+        else if (nxt < 0) best = i - prv;
+        else best = Math.abs(i - nxt) < Math.abs(i - prv) ? i - nxt : i - prv;   // tie: the earlier active line
+        if ((best < 0 && best >= -2) || (best > 0 && best <= 3)) d = String(best);
+      }
+      if (d === null) { if ('ytmtD' in l.dataset) delete l.dataset.ytmtD; }
+      else if (l.dataset.ytmtD !== d) l.dataset.ytmtD = d;
+    }
+  });
+
+  // the lyrics column: a ResizeObserver for the width and the shared hub for everything else
+  function hookLyricsColumn() {
+    const c = document.querySelector('.blyrics-container');
+    if (!c || c === lockEl) return;
+    lockEl = c;
+    if (lockRO) lockRO.disconnect();
+    lockRO = new ResizeObserver(() => {
+      const w = c.clientWidth;
+      if (w !== lockedW) { lockedW = w; lockSoon(); }   // height changes are ignored
+    });
+    lockRO.observe(c);
+    hub.attach(c);
+    fadeSoon(); lockSoon();
+    for (const f of window.__ytmt.slow) f();             // let the pill / ring pick up the new rows
+  }
+  hub.on((recs, structural) => {
+    let hit = structural;
+    for (const m of recs) {
+      if (m.type !== 'attributes' || m.attributeName !== 'class') continue;   // word-state records are the most frequent and irrelevant here
+      const t = m.target;
+      if (t.classList.contains('blyrics--line')) { pulseHold(t); hit = true; }   // word spans change class constantly, only react to the lines
+    }
+    if (hit) fadeSoon();
+    if (structural) lockSoon();
+  });
+
+  /* ======================================================================
+     7. BOOT
+     No polling. What replaced it:
+       - fullscreen:   an attribute observer on <ytmusic-app-layout> (sets the FS flag)
+       - lyrics:       the hub (one observer on .blyrics-container)
+       - cover:        an attribute observer on the player-bar <img>
+       - menus:        scanned for ~2 s after something menu-like is added to the page
+       - safety net:   one cheap isConnected-style check every 3 s, for elements YTM replaced
+     ====================================================================== */
+  let layoutEl = null, layoutMO = null;
+  function onFSChange() {
+    const v = !!(layoutEl && layoutEl.hasAttribute('player-fullscreened'));
+    FS = v;
+    if (!FS) setHold(false);
+    hookLyricsColumn(); lockSoon(250); fadeSoon();
+    ensureUi(); setTimeout(ensureUi, 400); setTimeout(ensureUi, 1200);   // the side panel appears a moment after the attribute
+    if (window.__ytmt.onFS) window.__ytmt.onFS(FS);
+  }
+  function hookLayout() {
+    const l = document.querySelector('ytmusic-app-layout');
+    if (!l || l === layoutEl) return;
+    layoutEl = l;
+    if (layoutMO) layoutMO.disconnect();
+    layoutMO = new MutationObserver(onFSChange);
+    layoutMO.observe(l, { attributes: true, attributeFilter: ['player-fullscreened'] });
+    onFSChange();
+  }
+
+  const pass = timed('pass', () => { if (OFF.pass) return; try { hookMenus(); checkRoute(); } catch (e) { console.error('[ytmt]', e); } });
+
+  // menu bursts: re-scan every 250 ms for 2 s after a menu-ish node shows up (text is filled in a moment after the node)
+  let menuUntil = 0, menuT = 0;
+  const menuTick = () => {
+    menuT = 0;
+    pass();
+    if (performance.now() < menuUntil) menuT = setTimeout(menuTick, 250);
+  };
+  const menuBurst = () => { menuUntil = performance.now() + 2000; if (!menuT) menuT = setTimeout(menuTick, 100); };
+  window.addEventListener('click', menuBurst, { capture: true, passive: true });
+
+  // the only observer on <body>: childList only, and the callback does string tests and flag sets, nothing else
+  const MENUISH = /menu|popup|dropdown|compact-link|paper-item|dialog/;
+  let hookT = 0;
+  new MutationObserver(muts => {
+    let menu = false;
+    for (const m of muts) for (const n of m.addedNodes) {
+      if (n.nodeType === 1 && MENUISH.test(n.localName)) { menu = true; break; }
+    }
+    if (menu) menuBurst();
+    // lyrics container replaced / not hooked yet: look for it (at most every 250 ms)
+    if ((!lockEl || !lockEl.isConnected) && !hookT) hookT = setTimeout(() => { hookT = 0; hookLyricsColumn(); }, 250);
+  }).observe(document.body, { childList: true, subtree: true });
+
+  window.addEventListener('yt-navigate-finish', () => { pass(); hookLayout(); hookLyricsColumn(); hookCover(); });
+
+  // safety net: re-find elements that YTM replaced. all of these are cheap no-ops when nothing changed
+  setInterval(timed('ui', () => {
+    if (document.hidden || OFF.ui) return;
+    hookLayout(); hookLyricsColumn(); hookCover(); ensureUi();
+    for (const f of window.__ytmt.slow) f();
+  }), 3000);
+
+  window.ytmtOpen = () => openPicker(false);   // for testing: run ytmtOpen() in the DevTools console
+  ensureStyle();                               // registers the colour tokens before the first palette is applied
+  applyLyrics();
+  applyPulse();
+  applyVideoMode();
+  applyTheme();
+  booted = true;                               // from now on colour changes cross-fade
+  applyKaraoke();
+  hookLayout();
+  hookLyricsColumn();
+  hookCover();
+  ensureUi();
+  pass();
+})();
+
+
+/* ==========================================================================
+   PART 1b: Instrumental ring sync (drives --p on the gap rows from the video playhead)
+            + word pulse
+   ========================================================================== */
+(() => {
+  'use strict';
+
+  const { OFF, timed, hub } = window.__ytmt;
+
+  /* tuning, all in seconds */
+  const OFFSET = 0.15;          // shifts the playhead. Better Lyrics lights words ~0.12-0.15s early to hide render lag; this matches it
+  const LEAD = 0;               // ring starts this long after the gap starts
+  const TRIM = 0.25;            // ring is full this long before the next lyric starts
+  const FLAT_MAX = 0.8;         // longest wave-flatten at the end (same cap as --flat-ms in the CSS)
+  const USE_NEIGHBOURS = true;  // false = trust the instrumental row's own data-time / data-duration
+  const RING_FPS = 20;          // how many times a second the ring is updated. in the console: ytmtRingFps = 60 to compare
+  let lastRing = -1e9;
+
+  const root = document.documentElement;
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+  const num = v => { const n = parseFloat(v); return Number.isFinite(n) ? n : NaN; };
+  const isLyric = n => n.classList.contains('blyrics--line') && !n.classList.contains('blyrics--instrumental') && n.hasAttribute('data-time');
+
+  /* one window per row: where the ring starts and ends on the playhead */
+  const windows = new WeakMap();
+  function windowOf(el) {
+    let w = windows.get(el);
+    if (w) return w;
+    const t = num(el.dataset.time), d = num(el.dataset.duration);
+    if (!(t >= 0) || !(d > 0)) return null;          // not ready yet, try again next frame
+
+    let s = t, e = t + d, prevEnd = NaN, nextStart = NaN;
+    if (USE_NEIGHBOURS) {
+      let p = el.previousElementSibling; while (p && !isLyric(p)) p = p.previousElementSibling;
+      let n = el.nextElementSibling;     while (n && !isLyric(n)) n = n.nextElementSibling;
+      if (p) prevEnd = num(p.dataset.time) + num(p.dataset.duration);
+      if (n) nextStart = num(n.dataset.time);
+      // only ever tighten the row's own window, never stretch it
+      const s2 = Number.isFinite(prevEnd) ? Math.max(s, prevEnd) : s;
+      const e2 = Number.isFinite(nextStart) ? Math.min(e, nextStart) : e;
+      if (e2 - s2 >= d * 0.5) { s = s2; e = e2; }    // if the neighbours disagree wildly, keep the row's numbers
+    }
+    s += LEAD; e -= TRIM;
+    if (e - s < 0.3) e = s + 0.3;
+
+    w = { s, e, flat: Math.min(FLAT_MAX, (e - s) * 0.4), own: [t, t + d], prevEnd, nextStart, p: -1, f: false, styled: false };
+    windows.set(el, w);
+    return w;
+  }
+
+  let video = null, synced = false, rows = null, lastNow = NaN, ringRAF = 0;
+  const getVideo = () => {
+    if (video && video.isConnected) return video;
+    return (video = document.querySelector('video.html5-main-video') || document.querySelector('video'));
+  };
+  const rowsList = () => rows || (rows = hub.inst());
+
+  /* hand control back to the CSS fallback */
+  function release() {
+    for (const el of hub.inst()) {
+      el.style.removeProperty('--p');
+      el.style.removeProperty('--flat-ms');
+      el.removeAttribute('data-ytmt-flat');
+      const w = windows.get(el);
+      if (w) { w.p = -1; w.f = false; w.styled = false; }
+    }
+    root.removeAttribute('data-ytmt-sync');
+    synced = false;
+  }
+
+  /* the loop only runs while there are gap rows and the video is playing. it is restarted by video events,
+     by the hub (rows changed) and by the tab becoming visible. paused video = zero frames */
+  const ringKick = () => { if (!ringRAF) ringRAF = requestAnimationFrame(frame); };
+  function frame(ts) {
+    ringRAF = 0;
+    if (document.hidden || OFF.ring) return;
+    if (ts - lastRing >= 1000 / (window.ytmtRingFps || RING_FPS) - 2) {     // -2: slack for frame-time jitter
+      lastRing = ts;
+      ringFrame();
+    }
+    const v = getVideo();
+    if (v && !v.paused && !v.ended && rowsList().length) ringKick();
+  }
+  const ringFrame = timed('ring', function () {
+    const v = getVideo();
+    if (!v || !Number.isFinite(v.currentTime)) { if (synced) release(); return; }
+    if (!synced) { root.setAttribute('data-ytmt-sync', ''); synced = true; lastNow = NaN; }
+
+    const now = v.currentTime + OFFSET;
+    if (now === lastNow) return;                     // paused or not moving: nothing to update
+    lastNow = now;
+
+    for (const el of rowsList()) {
+      const w = windowOf(el);
+      if (!w) continue;
+      if (!w.styled) {                                 // matches the flatten length the CSS will use
+        el.style.setProperty('--flat-ms', Math.round(w.flat * 1000) + 'ms');
+        w.styled = true;
+      }
+      // rows far from the playhead are either 0 or 100, so skip the maths once they are settled there
+      if ((now < w.s - 1 && w.p === 0) || (now > w.e + 1 && w.p === 100 && w.f)) continue;
+      const p = clamp((now - w.s) / (w.e - w.s), 0, 1) * 100;
+      if (Math.abs(p - w.p) >= 0.05 || (p !== w.p && (p === 0 || p === 100))) {
+        el.style.setProperty('--p', p.toFixed(2));
+        w.p = p;
+      }
+      const f = (w.e - now) <= w.flat;
+      if (f !== w.f) { el.toggleAttribute('data-ytmt-flat', f); w.f = f; }
+    }
+  });
+
+  hub.on((recs, structural) => { if (structural) { rows = null; lastNow = NaN; ringKick(); } });
+  for (const t of ['play', 'playing', 'seeking', 'seeked', 'loadeddata', 'timeupdate'])
+    document.addEventListener(t, e => { if (e.target instanceof HTMLVideoElement) { if (t !== 'timeupdate') lastNow = NaN; ringKick(); } }, true);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { lastNow = NaN; ringKick(); } });
+  window.__ytmt.slow.add(() => { if (!rows) ringKick(); });
+
+  const r2 = n => Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+  const names = list => [...new Set(list.map(a => a.animationName || a.constructor.name))].join(', ');
+
+  /* ytmtInstDebug(): snapshot of every gap row.
+     - "row anims" should NOT contain md-ind-fill. If it does, the CSS hooks aren't applied
+     - "--p inline" and "--p computed" should match. If computed stays 0, something is overriding it */
+  window.ytmtInstDebug = () => {
+    const v = getVideo();
+    console.log('[ytmt] html[data-ytmt-sync]:', root.hasAttribute('data-ytmt-sync'),
+      '| video found:', !!v, '| playhead + OFFSET:', v ? r2(v.currentTime + OFFSET) : null);
+    console.table(hub.inst().map(el => {
+      const w = windowOf(el);
+      if (!w) return { note: 'no data-time / data-duration yet' };
+      const bg = el.querySelector('.blyrics--instrumental-bg');
+      return {
+        'row start': r2(w.own[0]), 'row end': r2(w.own[1]),
+        'prev lyric end': r2(w.prevEnd), 'next lyric start': r2(w.nextStart),
+        'ring start': r2(w.s), 'ring end': r2(w.e),
+        classes: [...el.classList].filter(c => /active|animating|paused/.test(c)).join(' '),
+        'row anims': names(el.getAnimations()),
+        'ring anims': bg ? names(bg.getAnimations()) : '',
+        '--p inline': el.style.getPropertyValue('--p'),
+        '--p computed': getComputedStyle(el).getPropertyValue('--p').trim()
+      };
+    }));
+  };
+
+  /* ytmtInstWatch(): logs the playhead against the ring window twice a second, only near a gap.
+     Call it again to stop. */
+  let watchTimer = 0;
+  window.ytmtInstWatch = () => {
+    if (watchTimer) { clearInterval(watchTimer); watchTimer = 0; return console.log('[ytmt] watch off'); }
+    watchTimer = setInterval(() => {
+      const v = getVideo();
+      if (!v) return;
+      const now = v.currentTime + OFFSET;
+      for (const el of hub.inst()) {
+        const w = windowOf(el);
+        if (!w || now < w.s - 3 || now > w.e + 3) continue;
+        console.log('[ytmt] now', r2(now), '| ring', r2(w.s), '->', r2(w.e), '| p', r2(w.p),
+          '| flat', w.f, '|', [...el.classList].filter(c => /active|animating|paused/.test(c)).join(' '));
+      }
+    }, 500);
+    console.log('[ytmt] watch on (only logs within 3s of a gap). Call ytmtInstWatch() again to stop');
+  };
+
+  /* word pulse: starts the original keyframes once per word, so state changes can't cancel it.
+     Driven by the shared hub (only mutations inside the lyrics column, never the rest of the app).
+     Reads and writes are batched per mutation batch: all style reads first (one flush at most),
+     then every cancel / animate / pause, so no write is ever followed by a forced read */
+  {
+    root.setAttribute('data-ytmt-jspulse', '');
+    const EASE = 'cubic-bezier(0.2, 0, 0, 1)';
+    const REDUCED = matchMedia('(prefers-reduced-motion: reduce)');
+    const anims = new WeakMap();   // word -> its pulse animation (getAnimations() forces a style flush)
+    const live = w => { const a = anims.get(w); return a && a.playState !== 'finished' ? [a] : []; };
+    const LIVE_STATE = s => s === 'active' || s === 'past';
+    const PAUSED_RE = /(^|\s)blyrics--paused(\s|$)/;
+
+    hub.on(muts => {
+      /* ---- 1. sort the mutations (no style reads here) ---- */
+      const toPulse = new Set();     // words that just went active / past
+      const toggles = new Map();     // line -> paused? (only lines whose paused class really changed)
+      for (const m of muts) {
+        if (m.type !== 'attributes') continue;
+        const t = m.target;
+        if (m.attributeName === 'data-word-state') {
+          if (t.classList.contains('blyrics--word') &&
+              LIVE_STATE(t.getAttribute('data-word-state')) && !LIVE_STATE(m.oldValue)) toPulse.add(t);
+        } else if (t.classList.contains('blyrics--line')) {
+          const was = PAUSED_RE.test(m.oldValue || '');
+          const is = t.classList.contains('blyrics--paused');
+          if (was !== is) toggles.set(t, is);      // class churn that doesn't touch "paused" is ignored
+        }
+      }
+
+      const doPulse = !OFF.pulse && window.__ytmt.fs() && !REDUCED.matches && !root.hasAttribute('data-ytmt-nopulse');
+      const words = doPulse ? [...toPulse] : [];
+      if (!words.length && !toggles.size) return;
+
+      /* ---- 2. READ PHASE: everything that can flush style happens here, before any write ---- */
+      const P = window.__ytmt.pulse();
+      const delta = P.delta, tail = P.tail, start = P.start;
+      const plan = words.map(w => ({ w, dur: window.__ytmt.durOf(w), old: live(w), paused: !!w.closest('.blyrics--line.blyrics--paused') }));
+      const flips = [];
+      toggles.forEach((is, line) => {
+        line.querySelectorAll('.blyrics--word').forEach(w => {
+          const a = live(w);
+          if (a.length) flips.push([a, is]);
+        });
+      });
+
+      /* ---- 3. WRITE PHASE: no style reads below this line ---- */
+      for (const [a, is] of flips) a.forEach(x => is ? x.pause() : x.play());
+      for (const { w, dur, old, paused } of plan) {
+        old.forEach(a => a.cancel());
+        const a = w.animate(
+          [
+            { '--pa': 0, easing: EASE },
+            { offset: 0.13, '--pa': delta, easing: EASE },
+            { '--pa': 0 }
+          ],
+          { id: 'ytmt-pulse', duration: dur + tail, delay: dur * start / 100 }
+        );
+        anims.set(w, a);
+        if (paused) a.pause();
+      }
+    });
+  }
+
+  ringKick();
+})();
+
+
+/* ==========================================================================
+   PART 2: Lyrics pill (video mode)
+   ========================================================================== */
+(() => {
+  'use strict';
+  const { OFF, timed, hub } = window.__ytmt;
+  const root = document.documentElement;
+  const RM = matchMedia('(prefers-reduced-motion: reduce)');
+  const EASE = 'cubic-bezier(0.2, 0, 0, 1)';
+  const PX = 28, PY = 14;
+  const LINGER = 1.8;               // seconds the line stays after its end time (video time)
+  const LIVE = s => s === 'active' || s === 'past';
+  const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
+
+  const st = document.createElement('style');
+  st.textContent = `
+    @property --pa { syntax: "<number>"; inherits: false; initial-value: 0; }
+    @property --lw { syntax: "<number>"; inherits: true;  initial-value: 535; }
+    #ytm-pill { --maxw: calc(min(80vw, 1100px) - ${PX * 2}px); --headroom: .9;
+      --lw: var(--ytmt-wght-active, 535);
+      --hl: oklch(from var(--md-primary) .90 calc(c * .85) h);
+      position: fixed; z-index: 10; left: var(--x, 50%); top: var(--y, 90%);
+      translate: -50% -100%; transform-origin: 50% 100%;
+      display: grid; place-items: center; place-content: center; box-sizing: border-box; overflow: hidden;
+      width: 0; height: 0; pointer-events: none;
+      background: rgba(0, 0, 0, 0.8); border-radius: 999px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
+      font-family: var(--md-font, system-ui, sans-serif); font-optical-sizing: auto;
+      font-stretch: calc(var(--ytmt-wdth-active, 100) * 1%);
+      font-variation-settings: "ROND" var(--ytmt-rond-active, 80);
+      font-size: clamp(26px, 1.7vw, 44px);
+      opacity: 0; scale: .9;
+      transition: width 600ms var(--md-spring), height 600ms var(--md-spring),
+                  opacity 250ms var(--md-emph), scale 500ms var(--md-spring); }
+    #ytm-pill.show { opacity: 1; scale: 1; }
+    .vp-line { grid-area: 1 / 1; width: max-content; max-width: none; text-align: center; line-height: 1.3;
+      clip-path: inset(0 0 0 0); animation: vp-in .4s cubic-bezier(.16, 1, .3, 1) .15s both; }
+    .vp-line.m { max-width: calc(var(--maxw) * var(--headroom)); }
+    .vp-line.out { visibility: hidden; scale: .94; clip-path: inset(0 0 100% 0); animation: none;
+      transition: clip-path .5s ease-in, scale .5s ease-in, visibility 0s .5s; }
+    @keyframes vp-in { from { opacity: 0; translate: 0 1.1em; } to { opacity: 1; translate: 0 0; } }
+    .vp-row { white-space: nowrap; color: var(--hl); }
+    .vp-line.m .vp-row { white-space: normal; }
+    .vp-row.bg { font-size: .65em; margin-top: .2em; }
+    .vp-g { display: inline-block; white-space: nowrap; }
+    .vp-w { color: var(--md-on-surface-variant); opacity: .55;
+      font-weight: clamp(1, calc(var(--lw) + var(--pa)), 1000);
+      text-rendering: geometricPrecision; font-kerning: none;
+      transition: opacity 300ms var(--md-emph), color 300ms var(--md-emph); }
+    .vp-w:is([data-s="active"], [data-s="past"]) { opacity: 1; color: var(--hl); }
+    @media (prefers-reduced-motion: reduce) {
+      #ytm-pill, .vp-line, .vp-w { transition-duration: .01ms !important; animation: none !important; } }`;
+  document.head.append(st);
+
+  const pill = mk('div'); pill.id = 'ytm-pill';
+  document.body.append(pill);
+  let cur = null, raf = 0;
+
+  function pulse(src, dst) {
+    if (OFF.pulse || RM.matches || root.hasAttribute('data-ytmt-nopulse')) return;
+    const P = window.__ytmt.pulse();                 // from the saved settings: no getComputedStyle(root)
+    const dur = window.__ytmt.durOf(src);
+    dst.getAnimations().filter(a => a.id === 'vp-pulse').forEach(a => a.cancel());
+    dst.animate([{ '--pa': 0, easing: EASE }, { offset: .13, '--pa': Number.isFinite(P.delta) ? P.delta : 500, easing: EASE }, { '--pa': 0 }],
+      { id: 'vp-pulse', duration: dur + P.tail, delay: dur * (P.start || 0) / 100 });
+  }
+
+  function build(src) {
+    const el = mk('div', 'vp-line'), map = new Map();
+    src.querySelectorAll(':scope > .blyrics-line-main, :scope > .blyrics-background-line').forEach((r, i) => {
+      const row = mk('div', i ? 'vp-row bg' : 'vp-row');
+      const vis = r.querySelector(':scope > .blyrics-bidi-run:not(.blyrics-highlight-run)') || r;
+      let groups = [...vis.querySelectorAll('.blyrics-word-group')];
+      if (!groups.length) groups = [...vis.querySelectorAll('.blyrics--word')];
+      groups.forEach(gr => {
+        const g = mk('span', 'vp-g');
+        (gr.matches('.blyrics--word') ? [gr] : [...gr.querySelectorAll('.blyrics--word')]).forEach(w => {
+          const s = mk('span', 'vp-w', w.textContent.trim()); s.dataset.s = w.dataset.wordState || '';
+          map.set(w, s); g.append(s);
+        });
+        row.append(g, ' ');
+      });
+      if (!groups.length) row.append(mk('span', 'vp-w', r.textContent.trim()));
+      el.append(row);
+    });
+    return { src, el, map, w: 0, h: 0 };
+  }
+
+  // reads every group's offsetTop first (one layout), then inserts the <br>s
+  function fit(el) {
+    el.classList.add('m');
+    const tops = [...el.querySelectorAll('.vp-row')].map(row =>
+      [...row.querySelectorAll(':scope > .vp-g')].map(g => [g, g.offsetTop]));
+    for (const gs of tops) for (let i = 1; i < gs.length; i++)
+      if (gs[i][1] > gs[i - 1][1] + 2) gs[i][0].before(document.createElement('br'));
+    el.classList.remove('m');
+    return [el.offsetWidth, el.offsetHeight];
+  }
+
+  function grow(w, h) {
+    if (!cur) return;
+    cur.w = Math.max(cur.w, w); cur.h = Math.max(cur.h, h);
+    pill.style.width = cur.w + PX * 2 + 'px';
+    pill.style.height = cur.h + PY * 2 + 'px';
+  }
+  const ro = new ResizeObserver(es => {
+    if (cur && es.some(e => e.target === cur.el)) grow(cur.el.offsetWidth, cur.el.offsetHeight);
+  });
+
+  function swap(src) {
+    const old = cur && cur.el;
+    if (old) { ro.unobserve(old); old.classList.add('out'); setTimeout(() => old.remove(), 650); }
+    cur = build(src);
+    pill.append(cur.el);
+    const [w, h] = fit(cur.el);
+    grow(w + 4, h);
+    ro.observe(cur.el);
+  }
+
+  /* the timed lines, sorted, rebuilt only when the lyrics change (the hub sets tl = null on any structural
+     change). "latest line that has started" is a binary search */
+  let tl = null;
+  const timedLines = () => {
+    if (tl) return tl;
+    tl = hub.lines()
+      .filter(l => !l.classList.contains('blyrics--instrumental'))
+      .map(l => ({ l, t: parseFloat(l.dataset.time), d: parseFloat(l.dataset.duration) }))
+      .filter(x => x.t >= 0 && x.d > 0)
+      .sort((a, b) => a.t - b.t);
+    return tl;
+  };
+  const latest = (list, now) => {
+    let lo = 0, hi = list.length - 1, r = -1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (list[m].t <= now) { r = m; lo = m + 1; } else hi = m - 1; }
+    return r < 0 ? null : list[r];
+  };
+
+  /* the player: its position comes from a ResizeObserver (no getBoundingClientRect per sync) and
+     video-mode changes from an attribute observer */
+  let player = null, playerRO = null, playerMO = null, posOk = false, needPlace = true;
+  const inVideoMode = () => !!player && (player.hasAttribute('video-mode') || player.hasAttribute('video-mode_'));
+  function placePill() {
+    needPlace = false;
+    if (!player) { posOk = false; return; }
+    const r = player.getBoundingClientRect();
+    posOk = r.width > 50;
+    if (posOk) {
+      pill.style.setProperty('--x', r.left + r.width / 2 + 'px');
+      pill.style.setProperty('--y', r.bottom - 24 + 'px');
+    }
+  }
+  function hookPlayer() {
+    if (player && player.isConnected) return;
+    player = document.querySelector('ytmusic-player');
+    if (playerRO) playerRO.disconnect();
+    if (playerMO) playerMO.disconnect();
+    needPlace = true;
+    if (!player) return;
+    playerRO = new ResizeObserver(() => { placePill(); soon(); });
+    playerRO.observe(player);
+    playerMO = new MutationObserver(() => { needPlace = true; soon(); });
+    playerMO.observe(player, { attributes: true, attributeFilter: ['video-mode', 'video-mode_'] });
+  }
+
+  let video = null;
+  const getVideo = () => (video && video.isConnected) ? video : (video = document.querySelector('video.html5-main-video') || document.querySelector('video'));
+
+  const sync = timed('pill', function () {
+    raf = 0;
+    if (OFF.pill || !root.hasAttribute('data-ytmt-pill')) { pill.classList.remove('show'); needPlace = true; return; }
+    try {
+      hookPlayer();
+      if (!inVideoMode()) { pill.classList.remove('show'); needPlace = true; return; }   // not in video mode: nothing else to do
+      if (needPlace) placePill();
+      if (!posOk) { pill.classList.remove('show'); return; }
+      const v = getVideo();
+      let src = null;
+
+      if (v) {
+        const now = v.currentTime + 0.15;          // BL lights words ~0.15s early, so match it
+        const list = timedLines();
+        if (list.length) {
+          const x = latest(list, now);
+          if (x && now <= x.t + x.d + LINGER) src = x.l;   // else: done lingering
+        } else {                                              // no timing data: class fallback
+          const a = hub.lines().filter(l => !l.classList.contains('blyrics--instrumental') &&
+            (l.classList.contains('blyrics--active') || l.classList.contains('blyrics--animating')));
+          src = a[a.length - 1] || null;
+        }
+      }
+
+      if (src) {
+        pill.classList.add('show');
+        if (!cur || src !== cur.src) swap(src);
+      } else pill.classList.remove('show');
+    } catch (e) { console.error('[pill]', e); }
+  });
+  const soon = () => { if (!raf) raf = requestAnimationFrame(sync); };
+
+  hub.on((recs, structural) => {
+    let need = structural;
+    if (structural) tl = null;
+    for (const m of recs) {
+      if (m.type !== 'attributes') continue;
+      const t = m.target;
+      if (m.attributeName === 'data-word-state') {
+        const d = cur && cur.map.get(t);
+        if (d) { const s = t.dataset.wordState; d.dataset.s = s; if (LIVE(s) && !LIVE(m.oldValue)) pulse(t, d); }
+      } else if (t.classList.contains('blyrics--line')) need = true;
+    }
+    if (need) soon();
+  });
+
+  // replaces the old 250 ms interval: the video's own timeupdate (about 4 Hz, and not at all while paused)
+  for (const t of ['timeupdate', 'seeked', 'play', 'pause', 'loadeddata'])
+    document.addEventListener(t, e => { if (e.target instanceof HTMLVideoElement) soon(); }, true);
+  addEventListener('resize', () => { needPlace = true; soon(); });
+  new MutationObserver(soon).observe(root, { attributes: true, attributeFilter: ['data-ytmt-pill'] });
+  window.__ytmt.slow.add(soon);
+  soon();
+})();
+
+
+/* ==========================================================================
+   PART 3: Now playing + up next (M3)
+   Event-driven: no 250 ms interval. It runs on the video's timeupdate, on title / byline changes, on
+   fullscreen changes, and an idle timer that is only armed while the bar is up in fullscreen.
+   ========================================================================== */
+(() => {
+  'use strict';
+  const { OFF, timed } = window.__ytmt;
+  const PEEK_SECONDS = 8;
+  const IDLE_MS = 4000;
+  const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const FLY_MS = REDUCED ? 1 : 700;
+  const ART_MS = REDUCED ? 1 : 1300;
+  const root = document.documentElement;
+  const $ = (s, r = document) => r.querySelector(s);
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const div = cls => { const e = document.createElement('div'); if (cls) e.className = cls; return e; };
+
+  // cached lookups: re-query only when the element has been replaced
+  const cached = (sel, alt) => {
+    let el = null;
+    return () => (el && el.isConnected) ? el : (el = $(sel) || (alt ? $(alt) : null));
+  };
+  const getBar = cached('ytmusic-player-bar');
+  const getVideo = cached('video.html5-main-video', 'video');
+  const getArt = cached('ytmusic-app-layout[player-fullscreened] ytmusic-player');
+  const isFs = () => window.__ytmt.fs();
+
+  // the title / byline elements of the player bar, kept by hookBar() below (declared early so readNow can use them)
+  let titleMO = null, titleEls = [];
+
+  // elements are built with createElement because YouTube blocks innerHTML (Trusted Types)
+  const np = div(); np.id = 'ytm-np';
+  const npT = div('t'), npA = div('a');
+  np.append(npT, npA);
+
+  const card = div(); card.id = 'ytm-next';
+  const img = document.createElement('img'); img.alt = '';
+  const txt = div('txt'), cl = div('l'), ct = div('t'), ca = div('a');
+  cl.textContent = 'Up next';
+  txt.append(cl, ct, ca);
+  card.append(img, txt);
+
+  // hairline progress, shown only while the bar is hidden (css fades it in on html[data-ytm-idle])
+  const hair = div(); hair.id = 'ytm-hair';
+  const hairF = div('f'); hair.append(hairF);
+  document.body.append(np, card, hair);
+
+  // uses the elements hookBar() already found, so a timeupdate (about 4 Hz) costs no querySelector
+  const readNow = () => {
+    const [t, b] = titleEls;
+    if (t && t.isConnected) return { title: clean(t.textContent), byline: clean(b && b.textContent) };
+    const bar = getBar();                                // fallback until hookBar() has run
+    if (!bar) return null;
+    return { title: clean($('.title', bar)?.textContent), byline: clean($('.byline', bar)?.textContent) };
+  };
+
+  // queue thumbnails are lazy-loaded, so fall back to the item's data object
+  const realSrc = s => (s && !s.startsWith('data:')) ? s : '';
+  const readArt = n => {
+    const el = $('img', n);
+    const fromImg = realSrc(el?.currentSrc) || realSrc(el?.src) || realSrc(el?.getAttribute('src'));
+    if (fromImg) return fromImg;
+    const d = n.data;
+    const th = d?.thumbnail?.thumbnails
+            || d?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+    return th?.length ? th[th.length - 1].url : '';
+  };
+
+  // queue thumbnails are tiny, but the size is part of the URL
+  const big = u => u
+    .replace(/=w\d+-h\d+[^?]*$/, '=w600-h600-l90-rj')
+    .replace(/=s\d+[^?]*$/, '=s600');
+  let artHi = '', preload = null;
+
+  // next song = the queue item after the selected one
+  const readNext = () => {
+    const items = [...document.querySelectorAll('ytmusic-player-queue-item')];
+    const i = items.findIndex(x => x.hasAttribute('selected'));
+    const n = items[i + 1];
+    if (i < 0 || !n) return null;
+    const src = readArt(n);
+    return {
+      title: clean($('.song-title', n)?.textContent),
+      byline: clean($('.byline', n)?.textContent),
+      img: src,
+      big: big(src)
+    };
+  };
+
+  let lastKey = '', lastTitle = '', peeking = false, wasFs = false, quietUntil = 0, noNextUntil = 0;
+
+  // ---- idle auto-hide for the bottom bar (fullscreen only)
+  let idle = false, nearEnd = false, lastActive = performance.now();
+  let vtBusy = false, idleT = 0;
+  const isIdleAttr = () =>
+    (root.hasAttribute('data-ytm-idle') || root.hasAttribute('data-ytmt-hold')) &&
+    window.__ytmt.karaoke();
+
+  // idle flips the layout between the normal view and the karaoke stage. a view transition
+  // morphs the artwork, lyrics card and title between the two. the css only gives them
+  // view-transition-names while data-ytm-vt is set
+  const setIdle = v => {
+    if (v === idle) return;
+    idle = v;
+    const apply = () => { root.toggleAttribute('data-ytm-idle', v && window.__ytmt.karaoke()); place(); };
+    if (!document.startViewTransition || REDUCED || vtBusy || !wasFs) return apply();
+    vtBusy = true;
+    root.setAttribute('data-ytm-vt', '');
+    document.startViewTransition(apply).finished
+      .catch(() => {})
+      .finally(() => { vtBusy = false; root.removeAttribute('data-ytm-vt'); });
+  };
+
+  // the idle timer replaces the old poll: it fires once IDLE_MS after the last activity, and if there was
+  // activity in the meantime it re-arms for just the remaining time
+  const armIdle = ms => { if (idleT) clearTimeout(idleT); idleT = setTimeout(idleCheck, ms ?? IDLE_MS); };
+  const idleCheck = () => {
+    idleT = 0;
+    if (document.hidden || !wasFs || idle) return;     // woken / re-armed by wake() and tick()
+    if (barBusy()) { lastActive = performance.now(); return armIdle(); }
+    const rem = IDLE_MS - (performance.now() - lastActive);
+    if (rem > 0) return armIdle(rem);
+    setIdle(true);
+  };
+  const wake = () => {
+    lastActive = performance.now();
+    setIdle(false);
+    if (wasFs && !idleT) armIdle();
+  };
+
+  // the bar stays up while something needs it
+  const barBusy = () => {
+    const bar = getBar();
+    const vid = getVideo();
+    return peeking || nearEnd
+        || !!(vid && vid.paused)
+        || !!bar?.matches(':hover, :focus-within')
+        || !!$('tp-yt-iron-dropdown[opened], tp-yt-paper-dialog[opened]');
+  };
+
+  // mouse movement comes from the single pointermove listener in part 1 (it already drops synthetic moves)
+  window.__ytmt.onMove = wake;
+  for (const t of ['pointerdown', 'keydown', 'wheel', 'touchstart'])
+    addEventListener(t, wake, { passive: true, capture: true });
+
+const setNp = (now, delay) => {
+  npT.textContent = now.title;
+  npA.textContent = now.byline;
+  np.style.setProperty('--np-d', delay + 'ms');
+  if (!isFs()) { np.classList.remove('in'); return; }   // invisible in windowed mode, nothing to animate
+  np.classList.remove('in');
+  requestAnimationFrame(() => np.classList.add('in'));   // restarts the animation with no forced reflow
+};
+
+  const placePeek = () => {
+    const bar = getBar();
+    const play = bar && $('#play-pause-button', bar);
+    const time = bar && $('.time-info', bar);
+    if (!play || !time) return false;
+    // wait until the bar has finished sliding back in, or the card lands off-screen
+    if (bar.getAnimations().some(a => a instanceof CSSTransition && a.playState === 'running')) return false;
+    const p = play.getBoundingClientRect(), t = time.getBoundingClientRect();
+    card.style.left = (t.right + 24) + 'px';
+    card.style.top = (p.top + p.height / 2 - 28) + 'px';
+    return true;
+  };
+
+  const showPeek = () => {
+    if (performance.now() < noNextUntil) return;      // no next song found a moment ago: don't scan the queue every tick
+    const n = readNext();
+    if (!n || !n.title) { noNextUntil = performance.now() + 2000; return; }   // last in queue / radio not loaded yet: look again in 2 s
+    if (n.title === lastTitle || !placePeek()) return;
+    ct.textContent = n.title; ca.textContent = n.byline;
+    img.style.opacity = '';                       // in case a previous flight was interrupted
+    img.src = n.img || '';
+    img.style.visibility = n.img ? '' : 'hidden'; // keep the circle's space even without art
+    artHi = n.big;
+    if (artHi) { preload = new Image(); preload.src = artHi; }  // warm the cache so the flight doesn't pop in
+    card.classList.add('show'); peeking = true;
+  };
+  const hidePeek = () => { card.classList.remove('show'); peeking = false; };
+
+  // album art drops from the card onto the player artwork: drift, morph corners, bounce
+  const flyArt = () => {
+    const art = getArt();
+    const from = img.getBoundingClientRect();
+    if (!art || from.width < 10 || img.style.visibility === 'hidden') return;
+    const to = art.getBoundingClientRect();
+    if (to.width < 50) return;
+
+    // the ghost is laid out at the artwork's final size and scaled down to start,
+    // so only compositor properties animate
+    const ghost = img.cloneNode();
+    ghost.removeAttribute('id');
+    ghost.src = artHi || img.src;                 // high-res version
+    Object.assign(ghost.style, {
+      position: 'fixed', left: to.left + 'px', top: to.top + 'px',
+      width: to.width + 'px', height: to.height + 'px', margin: '0',
+      objectFit: 'cover', pointerEvents: 'none', zIndex: '2147483647',
+      transformOrigin: '50% 50%', visibility: 'visible', opacity: '1',
+      willChange: 'translate, scale'
+    });
+    document.body.append(ghost);
+    img.style.opacity = '0';                      // the card's copy hides while the ghost travels
+
+    // start offset is centre to centre because the scale origin is the centre
+    const dx = (from.left + from.width / 2) - (to.left + to.width / 2);
+    const dy = (from.top + from.height / 2) - (to.top + to.height / 2);
+    const radius = getComputedStyle(art).borderTopLeftRadius || '48px';
+    const s0 = `${from.width / to.width} ${from.height / to.height}`;
+    const out = 'cubic-bezier(.2,0,0,1)', inn = 'cubic-bezier(.4,0,1,1)', soft = 'cubic-bezier(.3,0,.3,1)';
+
+    const a = ghost.animate([
+      { translate: `${dx}px ${dy}px`, scale: s0, borderRadius: '50%', easing: out },
+      // drifts in, a little oversized, as if held above the artwork
+      { offset: .5, translate: '0 0', scale: '1.1', borderRadius: radius, easing: inn },
+      // drop: impact squash
+      { offset: .64, scale: '1.04 .94', easing: out },
+      // rebound
+      { offset: .76, scale: '.985 1.02', easing: soft },
+      { offset: .88, scale: '1.008 .996', easing: soft },
+      { offset: 1, scale: '1', borderRadius: radius }
+    ], { duration: ART_MS, fill: 'forwards' });
+
+    a.onfinish = () => {
+      img.style.opacity = '';
+      // hand over to the real artwork underneath
+      ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 250, easing: 'linear', fill: 'forwards' })
+           .onfinish = () => ghost.remove();
+    };
+  };
+
+  // card flies to the title block, then dissolves into it
+  const fly = () => {
+    peeking = false;
+    flyArt();
+    const c = card.getBoundingClientRect(), t = np.getBoundingClientRect();
+    const to = `${t.left - c.left}px ${t.top - c.top}px`;
+    const a = card.animate([
+      { translate: '0 0', scale: 1, opacity: 1 },
+      { translate: to, scale: 1.08, opacity: 1, offset: .65 },
+      { translate: to, scale: 1.08, opacity: 0 }
+    ], { duration: FLY_MS, easing: 'cubic-bezier(.2,0,0,1)', fill: 'forwards' });
+    a.onfinish = () => {
+      card.style.transition = 'none';
+      card.classList.remove('show');
+      a.cancel();
+      requestAnimationFrame(() => { card.style.transition = ''; });
+    };
+  };
+
+  const onChange = (now, first) => {
+    lastTitle = now.title;
+    quietUntil = performance.now() + 2500;   // don't peek off stale video timing
+    noNextUntil = 0;                         // new song: look for its successor again
+    const canFly = !first && peeking && root.hasAttribute('data-ytm-np') && np.hasAttribute('data-ready');
+    if (canFly) { fly(); setNp(now, FLY_MS * .55); }
+    else { hidePeek(); setNp(now, 0); }
+  };
+
+  // title block + line the lyrics card up with the art's top.
+  // normal: title under the artwork. idle (karaoke stage): title beside the corner thumbnail
+  // each value is written only when it changed
+  const setPos = (l, t, w) => {
+    if (np._l !== l) np.style.left =np._l = l;
+    if (np._t !== t) np.style.top = np._t = t;
+    if (np._w !== w) np.style.width = np._w = w;
+  };
+
+  /* is the artwork mid-animation? tracked from animationstart / animationend events instead of asking
+     getAnimations() (which forces a style flush). a retry cap stops a missed end event blocking forever */
+  const artAnims = new Set();
+  let placeTries = 0;
+  const onAnim = add => e => {
+    if (e.target !== getArt()) return;
+    if (add) artAnims.add(e.animationName); else artAnims.delete(e.animationName);
+  };
+  document.addEventListener('animationstart', onAnim(true), true);
+  document.addEventListener('animationend', onAnim(false), true);
+  document.addEventListener('animationcancel', onAnim(false), true);
+
+  const place = () => {
+    const art = getArt();
+    if (!art) return;
+    if (artAnims.size && placeTries < 12) {
+      placeTries++;
+      if (!place._t) place._t = setTimeout(() => { place._t = 0; place(); }, 400);
+      return;
+    }
+    placeTries = 0;
+    const r = art.getBoundingClientRect();
+    if (r.width < 20) return;
+    if (isIdleAttr()) {
+      setPos(Math.round(r.right + 24) + 'px',
+             Math.round(r.top + (r.height - np.offsetHeight) / 2) + 'px',
+             'min(900px, 70vw)');
+    } else {
+      setPos(Math.round(r.left) + 'px', Math.round(r.bottom + 20) + 'px', Math.round(r.width) + 'px');
+    }
+    if (!np.hasAttribute('data-ready')) np.setAttribute('data-ready', '');
+  };
+  let placeRO = null, placeEl = null;
+  const hookPlace = () => {
+    const art = getArt();
+    if (!art || art === placeEl) return;
+    placeEl = art;
+    if (placeRO) placeRO.disconnect();
+    placeRO = new ResizeObserver(() => place());   // runs after layout, so it can't force it
+    placeRO.observe(art);
+  };
+
+  let lastHair = '';
+  const tick = () => {
+    if (document.hidden || OFF.np) return;
+    const now = readNow();
+    if (!now || !now.title) return;
+    const key = now.title + '|' + now.byline;
+    if (key !== lastKey) { onChange(now, lastKey === ''); lastKey = key; }
+
+    const fs = isFs();
+    root.toggleAttribute('data-ytm-np', fs);
+    if (fs && !wasFs) { wasFs = true; setNp(now, 0); wake(); }
+    wasFs = fs;
+    if (!fs) {
+      if (peeking) hidePeek();
+      np.removeAttribute('data-ready');
+      setIdle(false);
+      if (idleT) { clearTimeout(idleT); idleT = 0; }
+      return;
+    }
+
+    hookPlace();
+    const v = getVideo();
+    const hasDur = !!(v && isFinite(v.duration) && v.duration > 0);
+    // the hairline is only visible in karaoke, so only update it then
+    if (hasDur && isIdleAttr()) {
+      const s = (v.currentTime / v.duration) + ' 1';
+      if (s !== lastHair) { hairF.style.scale = s; lastHair = s; }
+    }
+    const longEnough = hasDur && v.duration > PEEK_SECONDS * 2;
+    const left = longEnough ? v.duration - v.currentTime : Infinity;
+
+    // wake the bar a couple of seconds before the peek so it has settled by then
+    nearEnd = left <= PEEK_SECONDS + 2 && left > 0;
+    if (barBusy()) { if (idle) wake(); else lastActive = performance.now(); }
+    else if (!idle && !idleT) armIdle(Math.max(0, IDLE_MS - (performance.now() - lastActive)));
+
+    if (longEnough && performance.now() > quietUntil) {
+      if (!peeking && left <= PEEK_SECONDS && left > 0.4) showPeek();
+      else if (peeking && left > PEEK_SECONDS + 2) hidePeek();   // user seeked back
+    }
+  };
+
+  card.addEventListener('click', () => $('ytmusic-player-bar .next-button')?.click());
+  const tickT = timed('np', tick);
+
+  // what drives tick() now
+  for (const t of ['timeupdate', 'seeked', 'play', 'pause', 'ended', 'loadedmetadata', 'durationchange'])
+    document.addEventListener(t, e => { if (e.target instanceof HTMLVideoElement) tickT(); }, true);
+  window.__ytmt.onFS = () => tickT();
+  addEventListener('resize', tickT);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tickT(); });
+
+  // song change: watch just the title and byline elements, not the whole player bar
+  const hookBar = () => {
+    const bar = getBar();
+    if (!bar) return;
+    const els = [$('.title', bar), $('.byline', bar)].filter(Boolean);
+    if (els.length === titleEls.length && els.every((e, i) => e === titleEls[i])) return;
+    titleEls = els;
+    if (titleMO) titleMO.disconnect();
+    titleMO = new MutationObserver(() => tickT());
+    els.forEach(e => titleMO.observe(e, { childList: true, characterData: true, subtree: true }));
+    tickT();
+  };
+  window.__ytmt.slow.add(() => { hookBar(); tickT(); });   // safety net, every 3 s
+  hookBar();
+  tickT();
+})();
