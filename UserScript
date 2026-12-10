@@ -1403,7 +1403,9 @@
 
     // anything that changes how lines wrap makes every line stale
     if (force || fontAtW !== lockedW || !fontVal) { fontVal = getComputedStyle(all[0]).fontSize; fontAtW = lockedW; }
-    const key = lockedW + '|' + fontVal + '|' + pk;
+    const a = state.lyrics.active;
+    const activeW = typeof a.wght === 'number' ? a.wght : LYR_DEF.active.wght;
+    const key = [lockedW, fontVal, pk, activeW, a.wdth, a.rond].join('|');
     if (force || key !== lockKey) { lockGen++; lockKey = key; }
 
     let stale = all.filter(l => lockedGen.get(l) !== lockGen);
@@ -1419,19 +1421,10 @@
     }
 
     // the weight every word is forced to while measuring: the active weight plus the pulse peak
-    const activeW = typeof state.lyrics.active.wght === 'number' ? state.lyrics.active.wght : LYR_DEF.active.wght;
     const peak = String(clamp(activeW + pk, 1, 1000));
 
     const token = ++lockRun;
-    const stats = window.ytmtLockStats;
-
-stats.runs++;
-stats.lastReasons = [...lockTriggerReasons];
-
-for (const reason of lockTriggerReasons) {
-  stats.byReason[reason] =
-    (stats.byReason[reason] || 0) + 1;
-}
+    window.ytmtLockStats.runs++;
     let i = 0;
     const next = () => {
       if (token !== lockRun || !FS) return;        // superseded by a newer run (or left fullscreen)
