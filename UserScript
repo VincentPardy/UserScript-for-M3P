@@ -102,6 +102,7 @@
       });
       this.mo.observe(c, { subtree: true, childList: true, attributes: true, attributeOldValue: true,
                            attributeFilter: ['class', 'data-word-state'] });
+      for (const f of this.subs) { try { f([], true); } catch (e) { console.error('[ytmt]', e); } }
     }
   };
 
@@ -206,7 +207,7 @@
   // lyric overrides: a missing value = "use the CSS default"
   const LYR_DEF = { idle: { wght: 535, wdth: 100, rond: 80 }, active: { wght: 535, wdth: 100, rond: 80 } };   // keep in step with the --fs-*-idle/active defaults in the CSS
 
-  const PULSE_DEF = { on: false, start: 13, delta: 500, tail: 1000 };   // start: % into the word. delta: extra weight at the peak (can be negative). tail: settle time in ms
+  const PULSE_DEF = { on: false, start: 13, delta: 500, tail: 1000, comp: 20 };   // comp: width given back per weight unit, in thousandths (20 = 0.02)
   const LYR_KEYS = ['wght', 'wdth', 'rond'];
   const LYR_RANGES = { wght: [1, 1000, 'Weight'], wdth: [25, 151, 'Width'], rond: [0, 100, 'Roundness'] };
   const LYR_GROUPS = { idle: 'Inactive lines', active: 'Active line' };
@@ -233,6 +234,7 @@
     root.style.setProperty('--ytmt-pulse-start', String(state.pulse.start));
     root.style.setProperty('--ytmt-pulse-delta', String(state.pulse.delta));
     root.style.setProperty('--ytmt-pulse-tail', String(state.pulse.tail));
+    root.style.setProperty('--ytmt-pulse-comp', String(state.pulse.comp / 1000));
     root.setAttribute('data-ytmt-pv', '');
     lockSoon(120, true);   // pulse strength changes how wide a swollen word gets, so re-measure the wrapping
   }
@@ -577,7 +579,8 @@
       html[data-ytmt-pv] ytmusic-app-layout[player-fullscreened] {
         --pulse-delta: var(--ytmt-pulse-delta, 250);
         --pulse-tail: calc(var(--ytmt-pulse-tail, 260) * 1ms); }
-      @keyframes ytmt-pv { 13% { font-weight: clamp(1, calc(var(--pw, 700) + var(--pd, 250)), 1000); } }
+      @keyframes ytmt-pv { 13% { font-weight: clamp(1, calc(var(--pw, 700) + var(--pd, 250)), 1000);
+                                 font-stretch: calc((var(--ps, 100) - var(--pd, 250) * var(--pc, 0.02)) * 1%); } }
       .ytmt-pv { place-items: center; margin-bottom: 10px; }
       .ytmt-pv-word { display: inline-block; font-family: var(--md-font, system-ui, sans-serif); font-size: 44px; line-height: 56px;
         font-weight: var(--pw, 700); animation: ytmt-pv 1460ms cubic-bezier(.2, 0, 0, 1) infinite; }
@@ -652,7 +655,8 @@
     delta: 'M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66.19-.34.05-.08.07-.12C8.48 10.94 10.42 7.54 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C12.96 17.55 11 21 11 21z',
     tail: 'M6 2v6h.01L6 8.01 10 12l-4 4 .01.01H6V22h12v-5.99h-.01L18 16l-4-4 4-3.99-.01-.01H18V2H6zm10 14.5V20H8v-3.5l4-4 4 4zm-4-5l-4-4V4h8v3.5l-4 4z',
     start: 'M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42C16.07 4.74 14.12 4 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9 9-4.03 9-9c0-2.12-.74-4.07-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z',
-    rond: 'M19 19h2v2h-2v-2zm0-2h2v-2h-2v2zM3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm0-4h2V3H3v2zm4 0h2V3H7v2zm8 16h2v-2h-2v2zm-4 0h2v-2h-2v2zm4 0h2v-2h-2v2zm-8 0h2v-2H7v2zm-4 0h2v-2H3v2zM21 8c0-2.76-2.24-5-5-5h-5v2h5c1.65 0 3 1.35 3 3v5h2V8z'
+    rond: 'M19 19h2v2h-2v-2zm0-2h2v-2h-2v2zM3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm0-4h2V3H3v2zm4 0h2V3H7v2zm8 16h2v-2h-2v2zm-4 0h2v-2h-2v2zm4 0h2v-2h-2v2zm-8 0h2v-2H7v2zm-4 0h2v-2H3v2zM21 8c0-2.76-2.24-5-5-5h-5v2h5c1.65 0 3 1.35 3 3v5h2V8z',
+    comp: 'M4 9h16v2H4zm0 4h16v2H4zM2 5h2v14H2zm18 0h2v14h-2z',
   };
   const svgEl = (tag, attrs = {}) => {
     const e = document.createElementNS(NS, tag);
@@ -780,7 +784,11 @@
     let tab = 'colour';
     const REDUCED_UI = matchMedia('(prefers-reduced-motion: reduce)').matches;
     const TAB_ORDER = ['colour', 'lyrics', 'pulse', 'karaoke'];
-    const fmt = (g, k, v) => g !== 'pulse' ? String(v) : k === 'start' ? v + '%' : k === 'tail' ? v + ' ms' : (v > 0 ? '+' : '') + v;
+        const fmt = (g, k, v) => g !== 'pulse' ? String(v)
+      : k === 'start' ? v + '%'
+      : k === 'tail' ? v + ' ms'
+      : k === 'comp' ? (v / 1000).toFixed(3)
+      : (v > 0 ? '+' : '') + v;
     let shown = false;
 
     // sliders edit a draft; state.lyrics (and the real lyrics) only change on Save
@@ -811,7 +819,8 @@
       return wrap;
     };
 
-    const PULSE_ROWS = [['start', 'Starts at (% into the word)', 0, 90], ['delta', 'Strength', -500, 500], ['tail', 'Settle time', 0, 2000]];
+    const PULSE_ROWS = [['start', 'Starts at (% into the word)', 0, 90], ['delta', 'Strength', -500, 500],
+                        ['comp', 'Width compensation', 0, 100], ['tail', 'Settle time', 0, 2000]];
     const pulsePanel = () => {
       const wrap = h('div', { class: 'ytmt-panel', 'data-panel': 'pulse', hidden: '' },
         h('div', { class: 'ytmt-prev ytmt-pv' }, h('span', { class: 'ytmt-pv-word', text: 'Pulse' })));
@@ -933,6 +942,8 @@
       el.querySelectorAll('[data-pulse-row]').forEach(r => r.classList.toggle('off', !draft.pulse.on));
       const pw = el.querySelector('.ytmt-pv-word');
       if (pw) {                                                   // live preview of the pulse
+        pw.style.setProperty('--ps', cur('active', 'wdth'));
+        pw.style.setProperty('--pc', draft.pulse.comp / 1000);
         pw.style.setProperty('--pw', cur('active', 'wght'));
         pw.style.setProperty('--pd', draft.pulse.delta);
         pw.style.fontStretch = cur('active', 'wdth') + '%';
@@ -1674,7 +1685,7 @@
     if (video && video.isConnected) return video;
     return (video = document.querySelector('video.html5-main-video') || document.querySelector('video'));
   };
-  const rowsList = () => rows || (rows = hub.inst());
+  const rowsList = () => hub.inst();
 
   /* hand control back to the CSS fallback */
   function release() {
@@ -1734,7 +1745,7 @@
   for (const t of ['play', 'playing', 'seeking', 'seeked', 'loadeddata', 'timeupdate'])
     document.addEventListener(t, e => { if (e.target instanceof HTMLVideoElement) { if (t !== 'timeupdate') lastNow = NaN; ringKick(); } }, true);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { lastNow = NaN; ringKick(); } });
-  window.__ytmt.slow.add(() => { if (!rows) ringKick(); });
+  window.__ytmt.slow.add(() => ringKick());
 
   const r2 = n => Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
   const names = list => [...new Set(list.map(a => a.animationName || a.constructor.name))].join(', ');
