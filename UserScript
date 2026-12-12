@@ -1685,7 +1685,7 @@
     if (video && video.isConnected) return video;
     return (video = document.querySelector('video.html5-main-video') || document.querySelector('video'));
   };
-  const rowsList = () => hub.inst();
+const rowsList = () => hub.inst();
 
   /* hand control back to the CSS fallback */
   function release() {
@@ -2463,4 +2463,55 @@ const setNp = (now, delay) => {
   window.__ytmt.slow.add(() => { hookBar(); tickT(); });   // safety net, every 3 s
   hookBar();
   tickT();
+})();
+
+/* PART 4: progress knob on the compositor (replaces the `left` transition) */
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  const RM = matchMedia('(prefers-reduced-motion: reduce)');
+  const GLIDE = 1000;                       // same as the old CSS transition
+  let knob = null, bar = null, box = null, mo = null, ro = null;
+  let W = 0, ratio = 0, lastPx = null, anim = null;
+
+  const place = smooth => {
+    if (!knob || !W) return;
+    const px = ratio * W, from = lastPx;
+    lastPx = px;
+    // glide only for the normal once-a-second tick: forward and small. seeks, drags and resizes snap
+    const glide = smooth && !RM.matches && from !== null && px >= from && (px - from) < W * 0.03
+                  && !bar.matches(':active, [dragging], [pressed]');
+    if (anim) anim.cancel();
+    anim = knob.animate(
+      [{ translate: (glide ? from : px) + 'px 0' }, { translate: px + 'px 0' }],
+      { duration: glide ? GLIDE : 1, easing: 'linear', fill: 'forwards' });
+  };
+
+  const onStyle = () => {
+    const m = /left:\s*(-?[\d.]+)%/.exec(knob.getAttribute('style') || '');
+    if (!m) return;
+    ratio = parseFloat(m[1]) / 100;
+    if (!W) W = box.clientWidth;
+    place(true);
+  };
+
+  function hook() {
+    const k = document.querySelector('ytmusic-player-bar #progress-bar #sliderKnob');
+    if (!k || k === knob) return;
+    if (mo) mo.disconnect();
+    if (ro) ro.disconnect();
+    knob = k;
+    bar = k.closest('#progress-bar');
+    box = k.closest('#sliderContainer') || bar;
+    W = box.clientWidth; lastPx = null;
+    mo = new MutationObserver(onStyle);
+    mo.observe(k, { attributes: true, attributeFilter: ['style'] });
+    ro = new ResizeObserver(() => { const w = box.clientWidth; if (w !== W) { W = w; place(false); } });
+    ro.observe(box);
+    root.setAttribute('data-ytmt-knob', '');
+    onStyle();
+  }
+  window.__ytmt.slow.add(hook);
+  window.addEventListener('yt-navigate-finish', hook);
+  hook();
 })();
