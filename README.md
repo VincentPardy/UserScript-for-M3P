@@ -3,5 +3,5 @@
 Just create a new userscript in your JS injector (such at Tamper Monkey), paste this in, save and reload YTM, all changes should apply!
 
 # Changelog
->v1 - Released!
+>v1 - Released!                                 
  v1.01 - (Coming soon)
