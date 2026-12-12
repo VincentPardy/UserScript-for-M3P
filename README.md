@@ -4,4 +4,4 @@ Just create a new userscript in your JS injector (such at Tamper Monkey), paste 
 
 # Changelog
 >v1 - Released!                                 
- v1.01 - (Coming soon)
+ v1.01 - Refactored key line wrapping algorithm - factors EVERYTHING in now
