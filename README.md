@@ -1,6 +1,6 @@
 # UserScript-for-M3P
 
-Just create a new userscript in your JS injector (such at Tamper Monkey), paste this in, save and reload YTM, all changes should apply!
+Just create a new userscript in your JS injector (such at Tamper Monkey), paste this in, save and reload YTM, all changes should apply! (remember to switch this off once using s different theme, even just the built - in theme)
 
 # Changelog
 >v1 - Released!                                 
